@@ -14,26 +14,27 @@ import { abortMultipartUpload } from "../services/r2Service";
 const STALE_UPLOAD_MS = 6 * 60 * 60 * 1000; // 6h
 const BATCH_SIZE = 100;
 
-const STALE_STATUSES: UploadStatus[] = ["PENDING_UPLOAD", "UPLOAD_COMPLETED"];
+const STALE_STATUSES: UploadStatus[] = ["PENDING_UPLOAD"];
 
 /**
- * Mark stale PENDING_UPLOAD / UPLOAD_COMPLETED documents as FAILED and abort
- * their dangling R2 multipart uploads. Returns how many were reconciled.
+ * Mark stale PENDING_UPLOAD documents as FAILED and abort their dangling R2
+ * multipart uploads. Returns how many were reconciled.
  *
- * Staleness is measured by updatedAt, NOT createdAt: the PENDING_UPLOAD ->
- * UPLOAD_COMPLETED transition uses updateMany (which does not bump
- * @updatedAt), so for an upload that finished but was never enqueued,
- * updatedAt still tracks the init time — exactly when its multipart window
- * began. A row that both finished and is still younger than the window is one
- * the scheduler simply hasn't seen yet; the window gives it time to enqueue.
+ * Only PENDING_UPLOAD is reaped: UPLOAD_COMPLETED means "awaiting enqueue"
+ * and is the scheduler's job no matter its age — failing it after an outage
+ * would orphan a successfully uploaded R2 object with the wrong message.
+ *
+ * Staleness is measured by updatedAt, NOT createdAt. The window is generous:
+ * presigned part URLs expire in ~5m, so an upload older than the window was
+ * abandoned by construction.
  *
  * QUEUED / PROCESSING are worker-owned and have BullMQ stalled-recovery —
  * never touch them here.
  *
  * The transition is a conditional claim: updateMany only matches rows that
- * are STILL in STALE_STATUSES, so a row the scheduler advanced between the
- * select above and the claim here (UPLOAD_COMPLETED -> QUEUED) is left alone.
- * The R2 abort runs only after the claim lands, never before.
+ * are STILL in STALE_STATUSES, so a row complete-upload advanced between
+ * the select above and the claim here (PENDING_UPLOAD -> UPLOAD_COMPLETED)
+ * is left alone. The R2 abort runs only after the claim lands, never before.
  */
 export async function reconcileStaleUploads(): Promise<number> {
   const cutoff = new Date(Date.now() - STALE_UPLOAD_MS);
@@ -51,9 +52,9 @@ export async function reconcileStaleUploads(): Promise<number> {
   let reconciled = 0;
 
   for (const doc of stale) {
-    // Claim atomically: only rows STILL stale are ours. If the scheduler
-    // enqueued this row since the select, count is 0 and we walk away — no
-    // clobbering a QUEUED row back to FAILED.
+    // Claim atomically: only rows STILL stale are ours. If complete-upload
+    // advanced this row since the select, count is 0 and we walk away — no
+    // clobbering an UPLOAD_COMPLETED row back to FAILED.
     const claim = await prisma.document.updateMany({
       where: { id: doc.id, status: { in: STALE_STATUSES } },
       data: {

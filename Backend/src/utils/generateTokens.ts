@@ -1,5 +1,9 @@
 import * as jwt from "jsonwebtoken";
 import { JWT_ALGORITHM, JWT_AUDIENCE, JWT_ISSUER } from "./jwtConfig";
+import { requireEnv } from "./requireEnv";
+
+const JWT_SECRET = requireEnv("JWT_SECRET");
+const REFRESH_TOKEN_SECRET = requireEnv("REFRESH_TOKEN_SECRET");
 
 export const generateAccessToken = (userId: string, tokenVersion: number) => {
   return jwt.sign(
@@ -7,7 +11,7 @@ export const generateAccessToken = (userId: string, tokenVersion: number) => {
       userId,
       ver: tokenVersion,
     },
-    Bun.env.JWT_SECRET!,
+    JWT_SECRET,
     {
       algorithm: JWT_ALGORITHM,
       expiresIn: "15m",
@@ -22,7 +26,7 @@ export const generateRefreshToken = (userId: string) => {
     {
       userId,
     },
-    Bun.env.REFRESH_TOKEN_SECRET!,
+    REFRESH_TOKEN_SECRET,
     {
       algorithm: JWT_ALGORITHM,
       expiresIn: "7d",

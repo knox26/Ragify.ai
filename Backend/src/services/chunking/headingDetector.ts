@@ -30,6 +30,10 @@ export function dehyphenateText(text: string): string {
 const ATX_RE = /^#{1,6}\s+\S/;
 const ALL_CAPS_RE = /^[A-Z][A-Z0-9 .&/()-]{2,60}$/;
 const NUMBERED_RE = /^(\d+[.)]\s*)+[A-Z]/;
+const BARE_NUMBER_RE = /^\d{1,2}(?:\.\d+)*\s+[A-Z]/;
+const SECTION_PREFIX_RE =
+  /^(?:section|chapter|article|item)\s+(?:\d+(?:\.\d+)*[A-Z]?\b|[IVXLCDM]{2,}\b)/i;
+const DOTTED_LEADER_RE = /\.{2,}|…/;
 const STATEMENT_TITLE_RE =
   /^(consolidated\s+)?(balance sheets?|statements? of income|statements? of operations|statements? of cash flows?|statements? of (changes in )?(stockholders'?|shareholders'?|owners'?) equity|profit and loss|notes to (consolidated )?financial statements|management'?s discussion)/i;
 const HORIZONTAL_RULE_RE = /^[-—=\s]+$/;
@@ -45,8 +49,10 @@ function looksSentenceLike(line: string): boolean {
 /**
  * True when the line opens a new section. Rules in order:
  * ATX markdown → statement-title override → ALL-CAPS/short-title →
- * numbered → short-title fallback. Sentence-like lines, horizontal rules,
- * and empty lines are never headings.
+ * numbered → bare-number/section-prefix → short-title fallback.
+ * Sentence-like lines, horizontal rules, and empty lines are never
+ * headings (section prefixes only exclude trailing-period prose, since
+ * "Item 1A. Risk" is enumeration, not a sentence boundary).
  */
 export function isHeadingLine(line: string): boolean {
   const text = normalizeHeadingLine(line);
@@ -61,10 +67,33 @@ export function isHeadingLine(line: string): boolean {
   // Content markers: lists, meta separators, labels, dates, and parenthetical
   // qualifiers mean a line is content, not a title ("JavaScript, Go, SQL",
   // "Austin, TX | Mar 2023 – Present", "DIN: 10106739", "May 2021",
-  // "AWS Certified ... Associate (2024)"). Explicit matchers above (ATX,
-  // statement titles, ALL-CAPS, numbered) still win for real headings.
+  // "AWS Certified ... Associate (2024)"). Explicit matchers (ATX,
+  // statement titles, ALL-CAPS, numbered, bare-number, section-prefix)
+  // still win for real headings.
   const FALLBACK_CONTENT_RE =
     /[|,:\u2013\u2014]|\b(19|20)\d{2}\b|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b/i;
+
+  // Bare-number ("1 INTRODUCTION") and section-prefix ("Item 1A. Risk")
+  // headings: numbered without trailing punctuation, so NUMBERED_RE and
+  // the ^[A-Z] matchers miss them. Bare numbers carry fallback-strength
+  // guards plus a TOC dotted-leader exclusion; explicit prefixes are
+  // stronger evidence, so only trailing-period prose is excluded.
+  if (
+    BARE_NUMBER_RE.test(text) &&
+    text.length <= 80 &&
+    !looksSentenceLike(text) &&
+    !DOTTED_LEADER_RE.test(text) &&
+    !FALLBACK_CONTENT_RE.test(text)
+  ) {
+    return true;
+  }
+  if (
+    SECTION_PREFIX_RE.test(text) &&
+    text.length <= 80 &&
+    !/\.\s*$/.test(text)
+  ) {
+    return true;
+  }
 
   // Short-title fallback: brief, non-sentence, marker-free lines read as titles.
   if (

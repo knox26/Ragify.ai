@@ -38,22 +38,24 @@ export type RerankHit = {
   score: number;
 };
 
+export type RerankOpts = {
+  userId?: string;
+  /**
+   * Variant query texts (subqueries, step-back). CosineReranker scores
+   * each candidate against the best-matching of question + variants, so
+   * a chunk retrieved by a component subquery is judged against that
+   * subquery — not punished for missing the original wording. Other
+   * implementations ignore it.
+   */
+  variants?: string[];
+};
+
 export interface Reranker {
   readonly name: "cohere" | "noop" | "cosine";
   rerank(
     query: string,
     candidates: RerankCandidate[],
-    opts?: {
-      userId?: string;
-      /**
-       * Variant query texts (subqueries, step-back). CosineReranker scores
-       * each candidate against the best-matching of question + variants, so
-       * a chunk retrieved by a component subquery is judged against that
-       * subquery — not punished for missing the original wording. Other
-       * implementations ignore it.
-       */
-      variants?: string[];
-    },
+    opts?: RerankOpts,
   ): Promise<RerankHit[]>;
 }
 
@@ -500,7 +502,7 @@ export class CosineReranker implements Reranker {
   async rerank(
     query: string,
     candidates: RerankCandidate[],
-    opts?: { userId?: string },
+    opts?: RerankOpts,
   ): Promise<RerankHit[]> {
     try {
       const userId = opts?.userId;
@@ -517,13 +519,14 @@ export class CosineReranker implements Reranker {
       // ("quick ratio"). Dedupes identical texts to save embedding calls.
       const queryTexts = [query, ...(opts?.variants ?? [])];
       const seen = new Set<string>();
-      const qvecs: number[][] = [];
-      for (const text of queryTexts) {
+      const unique = queryTexts.filter((text) => {
         const key = text.trim().toLowerCase().replace(/\s+/g, " ");
-        if (!key || seen.has(key)) continue;
+        if (!key || seen.has(key)) return false;
         seen.add(key);
-        qvecs.push(await embed(text));
-      }
+        return true;
+      });
+      // Embeddings are independent — fan out instead of awaiting in series.
+      const qvecs = await Promise.all(unique.map((text) => embed(text)));
       const vecs = await fetch(
         userId,
         candidates.map((c) => c.id),

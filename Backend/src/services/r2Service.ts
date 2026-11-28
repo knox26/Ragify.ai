@@ -4,15 +4,18 @@ import {
   CompleteMultipartUploadCommand,
   CreateMultipartUploadCommand,
   CompleteMultipartUploadCommandOutput,
+  DeleteObjectCommand,
   HeadObjectCommand,
+  ListPartsCommand,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 import { r2Client } from "../libs/r2Client";
+import { requireEnv } from "../utils/requireEnv";
 
-const BUCKET_NAME = Bun.env.R2_BUCKET_NAME!;
+export const BUCKET_NAME = requireEnv("R2_BUCKET_NAME");
 const PRESIGNED_URL_EXPIRY = 60 * 5; // 5 minutes
 
 // ======================================================
@@ -149,6 +152,64 @@ export async function completeMultipartUpload({
   });
 
   return r2Client.send(command);
+}
+
+// ======================================================
+// List Uploaded Parts (size/count verification)
+// ======================================================
+
+export interface MultipartPartTotals {
+  partCount: number;
+  totalBytes: number;
+}
+
+/**
+ * Sum the actual R2-side parts of an in-progress multipart upload.
+ * Presigned UploadPart URLs cannot enforce size, so complete-upload calls
+ * this BEFORE assembling: it catches a client that declared 5 MB but PUT
+ * gigabytes, or that completed with a subset of parts. Paginates past the
+ * 1000-part ListParts page size.
+ */
+export async function listMultipartPartTotals({
+  r2Key,
+  uploadId,
+}: AbortMultipartUploadParams): Promise<MultipartPartTotals> {
+  let partCount = 0;
+  let totalBytes = 0;
+  let marker: string | undefined;
+
+  do {
+    const output = await r2Client.send(
+      new ListPartsCommand({
+        Bucket: BUCKET_NAME,
+        Key: r2Key,
+        UploadId: uploadId,
+        PartNumberMarker: marker,
+      }),
+    );
+
+    for (const part of output.Parts ?? []) {
+      partCount += 1;
+      totalBytes += part.Size ?? 0;
+    }
+
+    marker = output.IsTruncated ? output.NextPartNumberMarker : undefined;
+  } while (marker);
+
+  return { partCount, totalBytes };
+}
+
+// ======================================================
+// Delete Object
+// ======================================================
+
+export async function deleteR2Object(r2Key: string): Promise<void> {
+  await r2Client.send(
+    new DeleteObjectCommand({
+      Bucket: BUCKET_NAME,
+      Key: r2Key,
+    }),
+  );
 }
 
 // ======================================================

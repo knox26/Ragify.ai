@@ -4,12 +4,27 @@ import { signupSchema , loginSchema } from "../validators/authValidators";
 import { hashPassword, comparePassword } from "../utils/hashPass";
 import { generateAccessToken, generateRefreshToken } from "../utils/generateTokens";
 import { hashToken } from "../utils/hashToken";
-import { getTokenVersion, revokeAllSessions } from "../utils/tokenVersion";
+import { getTokenVersion, revokeAllSessions, trimSessions } from "../utils/tokenVersion";
 import {  setCookie, deleteCookie, getCookie} from 'hono/cookie'
 import type { Context } from "hono";
+import { verify } from "jsonwebtoken";
+import { JWT_ALGORITHM, JWT_AUDIENCE, JWT_ISSUER } from "../utils/jwtConfig";
+import { requireEnv } from "../utils/requireEnv";
 
 
 
+
+// Cookie deletion must mirror the set-time attributes: a non-Secure deletion
+// cannot clear a Secure cookie, leaving the token usable until expiry.
+const clearAuthCookies = (c: Context) => {
+  const opts = {
+    path: "/",
+    secure: Bun.env.NODE_ENV === "production",
+    sameSite: "Lax" as const,
+  };
+  deleteCookie(c, "accessToken", opts);
+  deleteCookie(c, "refreshToken", opts);
+};
 
 // Signup controller
 export const signupController = async (c: Context) => {
@@ -80,6 +95,8 @@ export const signupController = async (c: Context) => {
       }
     );
 
+    await trimSessions(user.id);
+
 
     // Generate Tokens
     const accessToken = generateAccessToken(user.id, user.tokenVersion);
@@ -108,7 +125,7 @@ export const signupController = async (c: Context) => {
       {
         success: true,
         message: "User created successfully",
-        user: {
+        data: {
           id: user.id,
           name: user.name,
           email: user.email,
@@ -246,6 +263,8 @@ export const loginController = async (c: Context) => {
       },
     });
 
+    await trimSessions(user.id);
+
     // 7. Set cookies
     setCookie(c, "accessToken", accessToken, {
       httpOnly: true,
@@ -267,7 +286,7 @@ export const loginController = async (c: Context) => {
     return c.json({
       success: true,
       message: "Login successful",
-      user: {
+      data: {
         id: user.id,
         name: user.name,
         email: user.email,
@@ -303,13 +322,7 @@ export const logoutController = async (c: Context) => {
     }
 
     // 3. Clear cookies
-    deleteCookie(c, "accessToken", {
-      path: "/",
-    });
-
-    deleteCookie(c, "refreshToken", {
-      path: "/",
-    });
+    clearAuthCookies(c);
 
     // 4. Response
     return c.json({
@@ -347,6 +360,24 @@ export const refreshController = async (c: Context) => {
       );
     }
 
+    // Verify the JWT signature/expiry before the DB lookup — rotation must
+    // not rely solely on the stored hash. Same pinned options as authMiddleware.
+    try {
+      verify(refreshToken, requireEnv("REFRESH_TOKEN_SECRET"), {
+        algorithms: [JWT_ALGORITHM],
+        issuer: JWT_ISSUER,
+        audience: JWT_AUDIENCE,
+      });
+    } catch {
+      return c.json(
+        {
+          success: false,
+          message: "Invalid refresh token",
+        },
+        401
+      );
+    }
+
     // 2. Find token in DB
     const tokenHash = hashToken(refreshToken);
 
@@ -368,7 +399,9 @@ export const refreshController = async (c: Context) => {
 
     // 3. Check expiry
     if (storedToken.expiresAt < new Date()) {
-      await prisma.refreshToken.delete({
+      // deleteMany (not delete): a concurrent request may have rotated first,
+      // which would throw P2025 and 500 here.
+      await prisma.refreshToken.deleteMany({
         where: {
           tokenHash,
         },
@@ -471,8 +504,7 @@ export const logoutAllController = async (c: Context) => {
     await revokeAllSessions(userId);
 
     // Clear cookies on this device too.
-    deleteCookie(c, "accessToken", { path: "/" });
-    deleteCookie(c, "refreshToken", { path: "/" });
+    clearAuthCookies(c);
 
     return c.json({
       success: true,

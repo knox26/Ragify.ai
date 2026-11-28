@@ -96,6 +96,7 @@ export async function decomposeQuery(question: string): Promise<string[]> {
       generateText({
         system: SUB_QUERY_SYSTEM,
         user: cleaned,
+        thinkingBudget: 0,
       }),
     );
 

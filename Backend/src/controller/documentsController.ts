@@ -1,9 +1,10 @@
 import { Context } from "hono";
-import { UploadStatus } from "@prisma/client";
+import { Prisma, UploadStatus } from "@prisma/client";
 import prisma from "../db/dbConfig";
 import {
   documentInitSchema,
   completeUploadSchema,
+  MAX_FILE_SIZE,
 } from "../validators/documentValidators";
 import { calculateMultipartInfo } from "../utils/calculateChunks";
 import { generateR2Key } from "../utils/r2Key";
@@ -15,8 +16,11 @@ import {
   generatePresignedUrls,
   abortMultipartUpload,
   completeMultipartUpload,
+  deleteR2Object,
+  listMultipartPartTotals,
   r2ObjectExists,
 } from "../services/r2Service";
+import { deleteDocumentChunks } from "../services/qdrantCollectionService";
 
 /**
  * Shared `status` query filter for the list and count endpoints. An absent
@@ -122,19 +126,60 @@ export const initUploadController = async (c: Context) => {
     }
 
     // Create document row first
-    await prisma.document.create({
-      data: {
-        id: documentId,
-        fileName,
-        fileSize,
-        mimeType,
-        r2Key,
-        userId,
-        status: "PENDING_UPLOAD",
-      },
-    });
+    try {
+      await prisma.document.create({
+        data: {
+          id: documentId,
+          fileName,
+          fileSize,
+          mimeType,
+          r2Key,
+          userId,
+          status: "PENDING_UPLOAD",
+          totalChunks,
+        },
+      });
+    } catch (error) {
+      if (
+        !(
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === "P2002"
+        )
+      ) {
+        throw error;
+      }
+      // Concurrent init with the same client-generated id lost the race —
+      // serve the winner's upload when it has settled. When the winner is
+      // still mid-setup (no uploadId yet), ask for a quick retry of the same
+      // init instead of creating a second multipart upload for its row.
+      const winner = await prisma.document.findUnique({
+        where: { id: documentId, userId },
+      });
+      if (winner?.status === "PENDING_UPLOAD" && winner.uploadId) {
+        const presignedUrls = await generatePresignedUrls({
+          r2Key,
+          uploadId: winner.uploadId,
+          totalChunks,
+        });
+        return c.json(
+          {
+            success: true,
+            message: "Upload already initialized",
+            data: { documentId, chunkSize, presignedUrls },
+          },
+          200,
+        );
+      }
+      return c.json(
+        { success: false, message: "Upload is being initialized, please retry" },
+        409,
+      );
+    }
 
     let uploadId: string | undefined;
+    // True once the row references the multipart: from then on the row owns
+    // cleanup (a retry reuses it, the reconciler aborts it if abandoned).
+    let uploadIdSaved = false;
 
     try {
       // Create multipart upload on R2
@@ -149,6 +194,7 @@ export const initUploadController = async (c: Context) => {
           uploadId,
         },
       });
+      uploadIdSaved = true;
 
       // Generate presigned URLs
       const presignedUrls = await generatePresignedUrls({
@@ -172,8 +218,10 @@ export const initUploadController = async (c: Context) => {
     } catch (error) {
       console.error("Failed to initialize multipart upload:", error);
 
-      // Cleanup multipart upload if it exists
-      if (uploadId) {
+      // Abort only a multipart this request created that no row references
+      // (the save above never ran). Aborting a saved one would leave the row
+      // pointing at a dead upload that the retry path reuses.
+      if (uploadId && !uploadIdSaved) {
         try {
           await abortMultipartUpload({
             r2Key,
@@ -184,20 +232,9 @@ export const initUploadController = async (c: Context) => {
         }
       }
 
-      // Mark document as failed
-      await prisma.document.update({
-        where: {
-          id: documentId,
-        },
-        data: {
-          status: "FAILED",
-          errorMessage:
-            error instanceof Error
-              ? error.message
-              : "Upload initialization failed",
-        },
-      });
-
+      // Leave the row PENDING_UPLOAD, not FAILED: the existing-row path heals
+      // it — recreating the multipart when uploadId is missing, regenerating
+      // presigned URLs when it is not.
       throw error;
     }
   } catch (error) {
@@ -247,12 +284,14 @@ export const completeUploadController = async (c: Context) => {
     }
 
     if (document.userId !== c.get("userId")) {
+      // 404, not 403: a wrong-owner id must be indistinguishable from a
+      // missing one, or ids become probeable across users.
       return c.json(
         {
           success: false,
-          message: "Unauthorized",
+          message: "Document not found",
         },
-        403,
+        404,
       );
     }
 
@@ -296,6 +335,48 @@ export const completeUploadController = async (c: Context) => {
     }
 
     try {
+      // H1: presigned UploadPart URLs cannot enforce size — verify the actual
+      // R2-side bytes BEFORE assembling. Catches a client that declared 5 MB
+      // but PUT gigabytes (worker OOM), or that completed with a subset of
+      // parts (silently partial document). Inside this try so a NoSuchUpload
+      // (previous attempt already completed) still reaches the recovery below,
+      // and other R2 errors keep the row PENDING_UPLOAD (retryable).
+      const { partCount, totalBytes } = await listMultipartPartTotals({
+        r2Key: document.r2Key,
+        uploadId: document.uploadId,
+      });
+
+      const expectedParts =
+        document.totalChunks ??
+        calculateMultipartInfo(Number(document.fileSize)).totalChunks;
+
+      let violation: string | null = null;
+      if (partCount !== expectedParts) {
+        violation = `Part count mismatch: R2 holds ${partCount} part(s), expected ${expectedParts}`;
+      } else if (totalBytes > MAX_FILE_SIZE) {
+        violation = "Upload exceeds the maximum file size";
+      } else if (totalBytes !== Number(document.fileSize)) {
+        violation = "Uploaded bytes do not match the declared file size";
+      }
+
+      if (violation) {
+        try {
+          await abortMultipartUpload({
+            r2Key: document.r2Key,
+            uploadId: document.uploadId,
+          });
+        } catch (abortError) {
+          console.error(abortError);
+        }
+
+        await prisma.document.update({
+          where: { id: documentId },
+          data: { status: "FAILED", errorMessage: violation },
+        });
+
+        return c.json({ success: false, message: violation }, 400);
+      }
+
       await completeMultipartUpload({
         r2Key: document.r2Key,
         uploadId: document.uploadId,
@@ -406,9 +487,152 @@ export const completeUploadController = async (c: Context) => {
   }
 };
 
-// Settled documents (COMPLETED / FAILED) can never change, so they're not
-// worth polling. The statuses endpoint only returns the rows a client could
-// act on — keeps the poll payload tiny.
+export const retryDocumentController = async (c: Context) => {
+  try {
+    const userId = c.get("userId");
+    const id = c.req.param("id") ?? "";
+
+    // Same guard as getDocumentController — a non-UUID would 500 in Postgres.
+    if (!isUuid(id)) {
+      return c.json({ success: false, message: "Document not found" }, 404);
+    }
+
+    const notRetryable = (status: string) =>
+      c.json(
+        {
+          success: false,
+          message: `Only FAILED documents can be retried (current: ${status})`,
+        },
+        400,
+      );
+
+    const doc = await prisma.document.findFirst({
+      where: { id, userId },
+      select: { status: true, r2Key: true },
+    });
+
+    if (!doc) {
+      return c.json({ success: false, message: "Document not found" }, 404);
+    }
+
+    if (doc.status !== "FAILED") {
+      return notRetryable(doc.status);
+    }
+
+    // Refuse to re-queue a document whose R2 object is gone (size-violation
+    // abort, init R2 failure, reconciler-abandoned upload) — the worker would
+    // just fail it again, burning a cycle each round. On uncertain (R2 error),
+    // allow the retry and let the worker fail explicitly.
+    let objectExists = true;
+    try {
+      objectExists = await r2ObjectExists(doc.r2Key);
+    } catch {
+      // R2 unreachable — uncertainty stays retryable.
+    }
+    if (!objectExists) {
+      return c.json(
+        {
+          success: false,
+          message: "Re-upload required: the document file no longer exists",
+        },
+        400,
+      );
+    }
+
+    // Atomic ownership-checked claim: only a FAILED row owned by this user
+    // moves back to UPLOAD_COMPLETED, where the scheduler re-enqueues it
+    // (stale terminal BullMQ jobs are already cleared there). The stale
+    // failure reason is cleared so a retried-then-completed row reads clean.
+    const claimed = await prisma.document.updateMany({
+      where: { id, userId, status: "FAILED" },
+      data: { status: "UPLOAD_COMPLETED", failureReason: null, errorMessage: null },
+    });
+
+    if (claimed.count === 0) {
+      // Lost a race between the read above and this claim (concurrent retry,
+      // delete, or a BullMQ attempt). Re-read for an honest message.
+      const current = await prisma.document.findFirst({
+        where: { id, userId },
+        select: { status: true },
+      });
+
+      if (!current) {
+        return c.json({ success: false, message: "Document not found" }, 404);
+      }
+
+      return notRetryable(current.status);
+    }
+
+    return c.json({
+      success: true,
+      message: "Document queued for retry",
+      data: { documentId: id, status: "UPLOAD_COMPLETED" },
+    });
+  } catch (error) {
+    console.error("Failed to retry document:", error);
+
+    return c.json({ success: false, message: "Internal Server Error" }, 500);
+  }
+};
+
+export const deleteDocumentController = async (c: Context) => {
+  try {
+    const userId = c.get("userId");
+    const id = c.req.param("id") ?? "";
+
+    if (!isUuid(id)) {
+      return c.json({ success: false, message: "Document not found" }, 404);
+    }
+
+    const doc = await prisma.document.findFirst({
+      where: { id, userId },
+      select: { status: true, r2Key: true },
+    });
+
+    if (!doc) {
+      return c.json({ success: false, message: "Document not found" }, 404);
+    }
+
+    // Only settled rows can be deleted: removing a QUEUED/PROCESSING row
+    // would let the in-flight worker resurrect Qdrant points after us, and
+    // an in-progress multipart is the reconciler's job.
+    if (doc.status !== "COMPLETED" && doc.status !== "FAILED") {
+      return c.json(
+        {
+          success: false,
+          message: `Only COMPLETED or FAILED documents can be deleted (current: ${doc.status})`,
+        },
+        409,
+      );
+    }
+
+    // Externals first, row last: orphan Qdrant points would stay searchable
+    // under this user's scope, while a surviving row is just retried. Both
+    // deletes are best-effort — a missing object/points is already the goal.
+    try {
+      await deleteDocumentChunks(id);
+    } catch (error) {
+      console.error("Failed to delete Qdrant chunks:", error);
+    }
+    try {
+      await deleteR2Object(doc.r2Key);
+    } catch (error) {
+      console.error("Failed to delete R2 object:", error);
+    }
+
+    await prisma.document.delete({ where: { id } });
+
+    return c.json({ success: true, message: "Document deleted successfully" });
+  } catch (error) {
+    console.error("Failed to delete document:", error);
+
+    return c.json({ success: false, message: "Internal Server Error" }, 500);
+  }
+};
+
+// Settled documents (COMPLETED / FAILED) change only via an explicit user
+// retry, so they're not worth polling. The statuses endpoint only returns
+// the rows a client could act on — keeps the poll payload tiny.
 const NON_TERMINAL_STATUSES: UploadStatus[] = [
   "PENDING_UPLOAD",
   "UPLOAD_COMPLETED",
@@ -430,7 +654,11 @@ export const getDocumentStatusesController = async (c: Context) => {
     }
 
     const docs = await prisma.document.findMany({
-      where: { userId, status: { in: NON_TERMINAL_STATUSES } },
+      where: {
+        userId,
+        status: { in: NON_TERMINAL_STATUSES },
+        ...keysetWhere("lt", pageParams.cursor, "updatedAt"),
+      },
       select: { id: true, status: true, updatedAt: true },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       take: pageParams.limit + 1,
@@ -537,6 +765,7 @@ export const getDocumentsController = async (c: Context) => {
         fileSize: true,
         mimeType: true,
         status: true,
+        failureReason: true,
         createdAt: true,
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],

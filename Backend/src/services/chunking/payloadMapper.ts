@@ -11,7 +11,7 @@ import {
   buildChunkPointId,
   type QdrantPoint,
 } from "../qdrantCollectionService";
-import { SPARSE_VECTOR_NAME, type SparseVector } from "../sparseVectorService";
+import { SPARSE_VECTOR_NAME, type Bm25Document } from "../sparseVectorService";
 
 export type ChunkDocument = {
   id: string;
@@ -27,7 +27,7 @@ export function chunkToPoint(
   chunk: Chunk,
   document: ChunkDocument,
   embedding: number[],
-  sparse: SparseVector,
+  sparse: Bm25Document,
   contentHash: string,
 ): QdrantPoint {
   if (!document.id) fail("document.id is required");

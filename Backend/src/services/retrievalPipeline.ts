@@ -29,8 +29,12 @@ import {
   buildQueryVariants,
   type QueryVariant,
 } from "./queryRewriter";
+import { contextualizeQuestion } from "./contextualizeQuestion";
+import type { HistoryTurn } from "./conversationHistory";
+import { classifyStatement } from "./questionStatementClassifier";
 import {
   retrieveChunks,
+  type MetadataHint,
   type RetrievedChunk,
 } from "./retrievalService";
 import {
@@ -56,6 +60,7 @@ export type PipelineRetriever = (params: {
   query: string;
   documentId?: string | null;
   topK?: number;
+  metadata?: MetadataHint;
 }) => Promise<RetrievedChunk[]>;
 
 export type PipelineRouter = (question: string) => Promise<RouteResult>;
@@ -64,6 +69,11 @@ export type PipelineRewriter = (
   question: string,
   route: QueryRoute,
 ) => Promise<QueryVariant[]>;
+
+export type PipelineContextualize = (
+  question: string,
+  history: HistoryTurn[],
+) => Promise<string>;
 
 export type GapDetector = (
   question: string,
@@ -82,6 +92,12 @@ export type PipelineMetrics = {
   rerankRetries: number;
   gapFillRounds: number;
   finalChunkCount: number;
+  /** True when the question was rewritten against conversation history. */
+  contextualized: boolean;
+  /** Applied metadata filter, e.g. "income_statement+consolidated"; null when none. */
+  metadataFilter: string | null;
+  /** True when a thin filtered pool triggered the unfiltered retry. */
+  metadataFallback: boolean;
 };
 
 export type PipelineObserver = (metrics: PipelineMetrics) => void;
@@ -90,8 +106,11 @@ export type RetrievePipelineArgs = {
   userId: string;
   question: string;
   documentId?: string | null;
+  /** Prior turns (oldest first, current message excluded). Empty = skip. */
+  history?: HistoryTurn[];
   // Injectable dependencies for tests + future tuning. Default to the
   // production implementations.
+  contextualize?: PipelineContextualize;
   router?: PipelineRouter;
   rewriter?: PipelineRewriter;
   retriever?: PipelineRetriever;
@@ -234,8 +253,15 @@ export function buildRerankInput(
 // Public API
 // ---------------------------------------------------------------------------
 
-const defaultRetriever: PipelineRetriever = ({ userId, query, documentId, topK }) =>
-  retrieveChunks({ userId, query, documentId, topK });
+const defaultRetriever: PipelineRetriever = ({ userId, query, documentId, topK, metadata }) =>
+  retrieveChunks({ userId, query, documentId, topK, metadata });
+
+/**
+ * Corrective floor: a filtered pool smaller than half the finalists means
+ * the hint likely excluded the answer. Derived from RERANK_TOP_K so the
+ * guard tracks the finalist count.
+ */
+const METADATA_GUARD_MIN_POOL = Math.max(1, Math.floor(RERANK_TOP_K / 2));
 
 const defaultGapDetector: GapDetector = (question, chunks) =>
   detectGaps(question, chunks);
@@ -256,19 +282,46 @@ export async function retrievePipeline(
   const retriever = args.retriever ?? defaultRetriever;
   const reranker = args.reranker ?? createReranker();
   const gapDetect = args.gapDetector ?? defaultGapDetector;
+  const contextualize = args.contextualize ?? contextualizeQuestion;
+
+  // 0. Resolve follow-ups against history into a standalone question.
+  // Fail-open: any failure keeps the original question.
+  let effective = cleaned;
+  let contextualized = false;
+
+  if (args.history && args.history.length > 0) {
+    try {
+      const standalone = await contextualize(cleaned, args.history);
+
+      if (standalone && standalone !== cleaned) {
+        effective = standalone;
+        contextualized = true;
+      }
+    } catch {
+      // Fall through with the original question.
+    }
+  }
+
+  // 0b. Classify the effective question for metadata pre-filtering. A
+  // null hint means unfiltered retrieval — today's behavior.
+  const hint = classifyStatement(effective);
+  const metadata: MetadataHint | undefined =
+    hint.statementType || hint.scope ? hint : undefined;
+  const metadataFilter =
+    [hint.statementType, hint.scope].filter(Boolean).join("+") || null;
 
   // 1. Route.
-  const route = await router(cleaned);
+  const route = await router(effective);
 
   // 2. Build variants.
-  const variants = await rewriter(cleaned, route.route);
+  const variants = await rewriter(effective, route.route);
 
   // Fall back to the original question if the rewriter dropped everything
   // (e.g. every variant failed). This keeps the pipeline stateless and
   // ensures we never return [] for a non-empty question just because the
   // router/rewriter misbehaved.
   const effectiveVariants: QueryVariant[] =
-    variants.length > 0 ? variants : [{ kind: "original", text: cleaned }];
+    variants.length > 0 ? variants : [{ kind: "original", text: effective }];
 
   if (args.variantObserver) {
     try {
@@ -286,6 +339,7 @@ export async function retrievePipeline(
         query: variant.text,
         documentId: args.documentId,
         topK: GAP_FILL_MAX_CHUNKS,
+        metadata,
       }),
     ),
   );
@@ -302,13 +356,36 @@ export async function retrievePipeline(
     const result = await runGapFill({
       userId: args.userId,
       documentId: args.documentId ?? null,
-      question: cleaned,
+      question: effective,
       chunks: pool,
       retriever,
       gapDetect,
+      metadata,
     });
     pool = result.chunks;
     gapFillRounds = result.rounds;
+  }
+
+  // 5b. Corrective fallback: a thin filtered pool means the hint likely
+  // excluded the answer — re-run the same variants WITHOUT the metadata
+  // filter (the userId tenancy filter stays intact) and union the pools.
+  // Single round, never recursive.
+  let metadataFallback = false;
+
+  if (metadata !== undefined && pool.length < METADATA_GUARD_MIN_POOL) {
+    const fallbackGroups = await Promise.all(
+      effectiveVariants.map((variant) =>
+        retriever({
+          userId: args.userId,
+          query: variant.text,
+          documentId: args.documentId,
+          topK: GAP_FILL_MAX_CHUNKS,
+        }),
+      ),
+    );
+
+    pool = mergeAndDedupeChunks([pool, ...fallbackGroups], GAP_FILL_MAX_CHUNKS);
+    metadataFallback = true;
   }
 
   // 6. Rerank.
@@ -321,7 +398,7 @@ export async function retrievePipeline(
   }
   const { candidates, idToChunk } = buildRerankInput(pool);
   const rerankStart = Date.now();
-  const hits = await reranker.rerank(cleaned, candidates, {
+  const hits = await reranker.rerank(effective, candidates, {
     userId: args.userId,
     variants: effectiveVariants.map((v) => v.text),
   });
@@ -355,6 +432,9 @@ export async function retrievePipeline(
         rerankRetries: 0,
         gapFillRounds,
         finalChunkCount: finalChunks.length,
+        contextualized,
+        metadataFilter,
+        metadataFallback,
       });
     } catch {
       // Observer failures must not break the chat.
@@ -376,8 +456,9 @@ async function runGapFill(params: {
   chunks: RetrievedChunk[];
   retriever: PipelineRetriever;
   gapDetect: GapDetector;
+  metadata?: MetadataHint;
 }): Promise<{ chunks: RetrievedChunk[]; rounds: number }> {
-  const { userId, documentId, question, retriever, gapDetect } = params;
+  const { userId, documentId, question, retriever, gapDetect, metadata } = params;
   let current = params.chunks;
   let rounds = 0;
 
@@ -399,6 +480,7 @@ async function runGapFill(params: {
           query: gapQuery,
           documentId,
           topK: GAP_FILL_TOP_K,
+          metadata,
         }),
       ),
     );

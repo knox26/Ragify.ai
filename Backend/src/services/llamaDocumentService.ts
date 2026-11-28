@@ -1,5 +1,6 @@
 import type { ParsedPage } from "../parsers/parserTypes";
 import { chunkDocument } from "./chunking/chunkPipeline";
+import { enrichChunkTags, type SectionTagger } from "./sectionTagger";
 
 // Chunk size in TOKENS (~4 chars/token). Applied per page — chunks never
 // cross page boundaries. Env-overridable so a page-aware chunk budget can be
@@ -27,6 +28,14 @@ interface CreateLlamaChunksParams {
    * and network-free; production passes the SEMANTIC_CHUNKING_ENABLED flag.
    */
   semanticEnabled?: boolean;
+  /**
+   * Opt into tag enrichment (doc scope backfill + bounded LLM retag of
+   * untagged sections). Defaults OFF for the same purity reason;
+   * production passes STATEMENT_TAGGING_ENABLED.
+   */
+  enrichTags?: boolean;
+  /** Injected section classifier for tests. Default: the LLM tagger. */
+  tagSection?: SectionTagger;
 }
 
 export interface ProcessedChunk {
@@ -257,6 +266,8 @@ export async function createLlamaChunks({
   pages,
   documentId,
   semanticEnabled = false,
+  enrichTags = false,
+  tagSection,
 }: CreateLlamaChunksParams): Promise<ProcessedChunk[]> {
   if (pages.length === 0) {
     return [];
@@ -264,8 +275,15 @@ export async function createLlamaChunks({
 
   try {
     const chunks = await chunkDocument(pages, documentId, { semanticEnabled });
+    const tagged = enrichTags
+      ? await enrichChunkTags(
+          chunks,
+          pages.map((page) => page.text).join("\n"),
+          tagSection ? { tagSection } : {},
+        )
+      : chunks;
 
-    return chunks.map((chunk) => ({
+    return tagged.map((chunk) => ({
       chunkIndex: chunk.chunkIndex,
       text: chunk.text,
       startOffset: chunk.startOffset,

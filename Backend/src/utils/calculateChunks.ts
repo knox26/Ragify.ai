@@ -1,4 +1,7 @@
-const chunkSize: number = Number(Bun.env.UPLOAD_CHUNK_SIZE) * 1024 * 1024;
+import { requirePositiveIntEnv } from "./requireEnv";
+
+const chunkSize: number =
+  requirePositiveIntEnv("UPLOAD_CHUNK_SIZE") * 1024 * 1024;
 
 export function calculateMultipartInfo(fileSize: number) {
   

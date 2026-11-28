@@ -1,12 +1,13 @@
 /**
  * Query router for the Phase 1 retrieval pipeline.
  *
- * Rule-first classification into one of five routes:
+ * Rule-first classification into one of six routes:
  *   - lookup         (single fact/figure)
  *   - metric_calc    (ratio/difference/percent from two+ figures)
  *   - multi_hop      (answer chains across facts)
  *   - comparison     (compare two entities)
  *   - conceptual     (definition/explanation)
+ *   - list_collection (enumerate the members of a set)
  *
  * When rules are inconclusive, an LLM fallback can run (opt-in via
  * QUERY_ROUTE_LLM_FALLBACK). Any failure — bad JSON, unknown route,
@@ -30,6 +31,7 @@ export type QueryRoute =
   | "multi_hop"
   | "comparison"
   | "conceptual"
+  | "list_collection"
   // "default" is the fail-open route — every error path returns this. It
   // reproduces today's full path (decompose + gap-fill, no HyDE/step-back)
   // so a router bug never narrows a complex query into a single-shot lookup.
@@ -41,6 +43,7 @@ export const QUERY_ROUTES: ReadonlyArray<QueryRoute> = [
   "multi_hop",
   "comparison",
   "conceptual",
+  "list_collection",
 ];
 
 export type RouteSource = "rule" | "llm" | "default";
@@ -68,15 +71,16 @@ export type RouterOptions = {
 const QUERY_ROUTE_ENABLED = (Bun.env.QUERY_ROUTE_ENABLED ?? "true") !== "false";
 const QUERY_ROUTE_LLM_FALLBACK = (Bun.env.QUERY_ROUTE_LLM_FALLBACK ?? "true") !== "false";
 
-const ROUTER_SYSTEM = [
+export const ROUTER_SYSTEM = [
   "You classify a user's question into one of these retrieval routes for a RAG system over the user's uploaded documents (any domain):",
-  "- lookup: a single fact or figure",
-  "- metric_calc: a ratio, growth rate, percentage change, or arithmetic over figures",
-  "- multi_hop: a question that chains across multiple facts in the documents",
-  "- comparison: comparing two or more entities side by side",
-  "- conceptual: a definition, explanation, or why/how question",
+  "- lookup: a single fact or figure (e.g. What was revenue in 2021?)",
+  "- metric_calc: a ratio, growth rate, percentage change, or arithmetic over figures (e.g. What is the quick ratio?)",
+  "- multi_hop: a question that chains across multiple facts in the documents (e.g. Who audited the firm that acquired X?)",
+  "- comparison: comparing two or more entities side by side (e.g. Compare AES and TCS ROA)",
+  "- conceptual: a definition, explanation, or why/how question (e.g. Why did margins fall?)",
+  "- list_collection: enumerate the members of a set (e.g. Name the five values-based principles)",
   "",
-  'Return ONLY a JSON object: {"route": "<one of the five>", "confidence": <0..1>}.',
+  'Return ONLY a JSON object: {"route": "<one of the six>", "confidence": <0..1>}.',
   "Pick the most specific route that fits. Lower confidence when ambiguous.",
   "No text outside the JSON.",
 ].join("\n");
@@ -176,6 +180,13 @@ export function looksLikeConceptual(question: string): boolean {
 }
 
 /**
+ * Detect a list-collection question — enumerate the members of a set.
+ */
+export function looksLikeList(question: string): boolean {
+  return /^\s*(name|list)\b/i.test(question);
+}
+
+/**
  * Try rule-first classification. Returns null when rules are inconclusive.
  */
 export function classifyByRules(question: string): QueryRoute | null {
@@ -187,6 +198,7 @@ export function classifyByRules(question: string): QueryRoute | null {
   if (looksLikeComparison(question)) return "comparison";
   if (looksLikeMetricCalc(question)) return "metric_calc";
   if (looksLikeMultiHop(question)) return "multi_hop";
+  if (looksLikeList(question)) return "list_collection";
   if (looksLikeConceptual(question)) return "conceptual";
 
   return null;
@@ -269,7 +281,7 @@ export async function routeQuery(
   }
 
   try {
-    const raw = await generate({ system: ROUTER_SYSTEM, user: cleaned });
+    const raw = await generate({ system: ROUTER_SYSTEM, user: cleaned, thinkingBudget: 0 });
     const parsed = parseRouteResponse(raw);
 
     if (!parsed) {
@@ -311,6 +323,8 @@ export function routeStrategy(route: QueryRoute): Set<RetrievalStrategy> {
       return new Set(["decompose", "stepback", "gapFill"]);
     case "conceptual":
       return new Set(["decompose", "hyde", "stepback"]);
+    case "list_collection":
+      return new Set(["decompose", "gapFill"]);
     default:
       // "default" → reproduces today's behavior exactly.
       return new Set(["decompose", "gapFill"]);

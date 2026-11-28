@@ -23,13 +23,15 @@ export const GAP_FILL_MAX_ROUNDS = Number(Bun.env.GAP_FILL_MAX_ROUNDS ?? 2);
 export const GAP_FILL_TOP_K = Number(Bun.env.GAP_FILL_TOP_K ?? 12);
 export const GAP_FILL_MAX_CHUNKS = Number(Bun.env.GAP_FILL_MAX_CHUNKS ?? 32);
 
-// How much of each chunk's text the gap check sees. Enough to read financial
-// statement line-item labels without paying to ship the whole excerpt twice.
-const GAP_CHECK_CHARS = 700;
+// How much of each chunk's text the gap check sees. Wide enough to read
+// past the lead paragraph — a checker that cannot see a chunk's content
+// cannot judge it sufficient.
+export const GAP_CHECK_CHARS = 2000;
 
-const GAP_SYSTEM = [
+export const GAP_SYSTEM = [
   "You check whether the provided document excerpts contain enough information to fully answer a question.",
   "If a specific piece of information needed to answer is absent from the excerpts, list each missing piece as a short, standalone retrieval query.",
+  "A figure present without its defining concept still counts as missing: if the question's key terms match no excerpt wording, emit a definitional query for the unmatched term.",
   'Return ONLY valid JSON: {"complete": true} when sufficient, or {"complete": false, "missing": ["<query>", "..."]} with at most 3 missing items.',
   "No explanations, no markdown, no text outside the JSON.",
 ].join("\n");
@@ -96,6 +98,7 @@ export async function detectGaps(
     const raw = await generateText({
       system: GAP_SYSTEM,
       user,
+      thinkingBudget: 0,
     });
 
     return parseGapResponse(raw);

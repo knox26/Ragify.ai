@@ -42,6 +42,27 @@ export async function getTokenVersion(userId: string): Promise<number | null> {
   return user.tokenVersion;
 }
 
+const MAX_SESSIONS_PER_USER = 10;
+
+/**
+ * Keep the newest MAX_SESSIONS_PER_USER refresh tokens for a user, deleting
+ * the rest. Called after issuing a token on login/signup so sessions can't
+ * accumulate forever (only expired rows were cleaned before).
+ */
+export async function trimSessions(userId: string): Promise<void> {
+  const excess = await prisma.refreshToken.findMany({
+    where: { userId },
+    select: { id: true },
+    orderBy: { createdAt: "desc" },
+    skip: MAX_SESSIONS_PER_USER,
+  });
+  if (excess.length > 0) {
+    await prisma.refreshToken.deleteMany({
+      where: { id: { in: excess.map((t) => t.id) } },
+    });
+  }
+}
+
 /**
  * Revoke every session for a user: bump the version (invalidates all issued
  * access tokens) and delete all refresh tokens.

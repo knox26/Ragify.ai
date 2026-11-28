@@ -27,6 +27,30 @@ const CHAT_MODEL = Bun.env.GEMINI_CHAT_MODEL ?? "gemini-3.6-flash";
 const CHUNK_TEXT_CAP = Number(Bun.env.CHUNK_TEXT_CAP ?? 2200);
 const QUOTE_CAP = 300;
 const TITLE_CAP = 60;
+const PROMPT_EDGES_ORDER = (Bun.env.PROMPT_EDGES_ORDER ?? "true") !== "false";
+
+/**
+ * Lost-in-the-middle ordering for the answer prompt: models attend to the
+ * edges of long context, so the strongest chunks go first AND last and the
+ * weakest sit central (evens ascending, then odds descending). Exact-duplicate
+ * points are dropped first so numbering and window agree. Pure.
+ */
+export function orderChunksForAttention(
+  chunks: RetrievedChunk[],
+  enabled: boolean = PROMPT_EDGES_ORDER,
+): RetrievedChunk[] {
+  if (!enabled) return [...chunks];
+  const seen = new Set<string>();
+  const uniq = chunks.filter((c) => {
+    const key = `${c.documentId}:${c.chunkIndex}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const evens = uniq.filter((_, i) => i % 2 === 0);
+  const odds = uniq.filter((_, i) => i % 2 === 1).reverse();
+  return [...evens, ...odds];
+}
 
 export type ChatSourcePayload = {
   n: number;
@@ -80,7 +104,7 @@ export function buildUserPrompt(
   query: string,
   chunks: RetrievedChunk[],
 ): string {
-  const blocks = chunks.map((chunk, i) => {
+  const blocks = orderChunksForAttention(chunks).map((chunk, i) => {
     const fileName = chunk.fileName;
     const text =
       chunk.text.length > CHUNK_TEXT_CAP
@@ -109,18 +133,10 @@ export function buildUserPrompt(
  * Qdrant payload (written at ingest) — no DB join.
  */
 export function buildSources(chunks: RetrievedChunk[]): ChatSourcePayload[] {
-  const seen = new Set<string>();
   const sources: ChatSourcePayload[] = [];
 
-  for (const chunk of chunks) {
-    const key = `${chunk.documentId}:${chunk.chunkIndex}`;
-
-    if (seen.has(key)) {
-      continue;
-    }
-
-    seen.add(key);
-
+  // Same order + dedup as the prompt so [n] markers always agree.
+  for (const chunk of orderChunksForAttention(chunks)) {
     sources.push({
       n: sources.length + 1,
       documentId: chunk.documentId,
@@ -145,6 +161,40 @@ export function buildSources(chunks: RetrievedChunk[]): ChatSourcePayload[] {
  * Thinking is bounded so these return fast and stay within a small budget.
  */
 /**
+ * Sampling temperature for generation. Eval scripts default
+ * EVAL_DETERMINISTIC=1 (greedy decoding) so measurement runs don't flap
+ * on sampling variance; production stays at 0.2. Read at call time so
+ * tests can flip it without re-importing.
+ */
+export function generationTemperature(): number {
+  return Bun.env.EVAL_DETERMINISTIC === "1" ? 0 : 0.2;
+}
+
+/**
+ * Model config for single-shot completions. Pure — the thinking budget is
+ * explicit because a 1024-token budget silently truncates small maxOutputTokens
+ * caps (thinking consumes the output budget on this model family). The clamp
+ * below makes that class impossible: thinking always leaves room for the
+ * visible verdict.
+ */
+const THINKING_OUTPUT_RESERVE = 128;
+
+export function buildGenerationConfig(args: {
+  maxOutputTokens: number;
+  thinkingBudget?: number;
+}) {
+  const thinkingBudget = Math.max(
+    0,
+    Math.min(args.thinkingBudget ?? 1024, args.maxOutputTokens - THINKING_OUTPUT_RESERVE),
+  );
+  return {
+    temperature: generationTemperature(),
+    maxOutputTokens: args.maxOutputTokens,
+    thinkingConfig: { thinkingBudget },
+  };
+}
+
+/**
  * Try a generateContent call against one client. On a rate-limit, rotate
  * to the next healthy client and try once more.
  */
@@ -152,6 +202,7 @@ async function generateContentWithRotation(args: {
   system: string;
   user: string;
   maxOutputTokens: number;
+  thinkingBudget?: number;
 }): Promise<string> {
   let client = pickNextGeminiClient();
 
@@ -162,9 +213,7 @@ async function generateContentWithRotation(args: {
         contents: [{ role: "user", parts: [{ text: args.user }] }],
         config: {
           systemInstruction: args.system,
-          temperature: 0.2,
-          maxOutputTokens: args.maxOutputTokens,
-          thinkingConfig: { thinkingBudget: 1024 },
+          ...buildGenerationConfig(args),
         },
       });
 
@@ -190,20 +239,50 @@ export async function generateText({
   system,
   user,
   maxOutputTokens = 2048,
+  thinkingBudget,
 }: {
   system: string;
   user: string;
   maxOutputTokens?: number;
+  /** Override the 1024-token thinking budget; 0 disables thinking. */
+  thinkingBudget?: number;
 }): Promise<string> {
-  return generateContentWithRotation({ system, user, maxOutputTokens });
+  return generateContentWithRotation({
+    system,
+    user,
+    maxOutputTokens,
+    thinkingBudget,
+  });
+}
+
+export type HistoryContent = {
+  role: "user" | "model";
+  text: string;
+};
+
+/**
+ * Multi-turn contents for the chat call: prior turns first (oldest to
+ * newest), then the current excerpts + question as the final user turn.
+ * Empty history reproduces today's single-turn shape exactly. Pure.
+ */
+export function buildChatContents(
+  history: HistoryContent[],
+  userPrompt: string,
+): Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> {
+  return [
+    ...history.map((turn) => ({ role: turn.role, parts: [{ text: turn.text }] })),
+    { role: "user" as const, parts: [{ text: userPrompt }] },
+  ];
 }
 
 export async function* streamChatAnswer({
   systemPrompt,
   userPrompt,
+  history = [],
 }: {
   systemPrompt: string;
   userPrompt: string;
+  history?: HistoryContent[];
 }): AsyncGenerator<string> {
   // Chat streaming is on the user-facing path. Try the first healthy key;
   // on rate-limit, rotate once. If even the rotated key has no quota, the
@@ -218,10 +297,10 @@ export async function* streamChatAnswer({
   try {
     stream = await client.models.generateContentStream({
       model: CHAT_MODEL,
-      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      contents: buildChatContents(history, userPrompt),
       config: {
         systemInstruction: systemPrompt,
-        temperature: 0.2,
+        temperature: generationTemperature(),
         // gemini-3.6-flash is a thinking model: hidden reasoning tokens
         // count against maxOutputTokens. 1024 left only ~36 tokens for the
         // visible answer (observed MAX_TOKENS truncation at ~150 chars).
@@ -238,10 +317,10 @@ export async function* streamChatAnswer({
 
     stream = await client.models.generateContentStream({
       model: CHAT_MODEL,
-      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      contents: buildChatContents(history, userPrompt),
       config: {
         systemInstruction: systemPrompt,
-        temperature: 0.2,
+        temperature: generationTemperature(),
         maxOutputTokens: 8192,
       },
     });

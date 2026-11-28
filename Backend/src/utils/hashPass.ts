@@ -1,6 +1,7 @@
 import { hash, compare } from "bcryptjs";
+import { requireEnv } from "./requireEnv";
 
-const PEPPER = Bun.env.PASSWORD_PEPPER!;
+const PEPPER = requireEnv("PASSWORD_PEPPER");
 
 // Hash password with pepper
 export const hashPassword = async (password: string) => {

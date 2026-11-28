@@ -18,6 +18,10 @@ export type StatementType =
   | "equity"
   | "notes"
   | "mdna"
+  | "abstract"
+  | "methods"
+  | "results"
+  | "conclusion"
   | "other";
 
 export type ConsolidationScope = "consolidated" | "parent_company" | "unspecified";

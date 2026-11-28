@@ -54,9 +54,11 @@ export const SEMANTIC_BOUNDARY_THRESHOLD = num("SEMANTIC_BOUNDARY_THRESHOLD", 0.
 export const SEMANTIC_MIN_RUN_CHARS = num("SEMANTIC_MIN_RUN_CHARS", 2000);
 /** Kill-switch for the embedding-backed split (token fallback when off). */
 export const SEMANTIC_CHUNKING_ENABLED = bool("SEMANTIC_CHUNKING_ENABLED", true);
+/** Kill-switch for LLM section retagging at ingest (rules-only tags when off). */
+export const STATEMENT_TAGGING_ENABLED = bool("STATEMENT_TAGGING_ENABLED", true);
 
 /** Version stamp written on every Phase-2 point. Bumped on chunker changes. */
-export const PROCESSING_VERSION = num("PROCESSING_VERSION", 5);
+export const PROCESSING_VERSION = num("PROCESSING_VERSION", 7);
 
 /**
  * chatService truncates excerpts at CHUNK_TEXT_CAP (default 2200). Table

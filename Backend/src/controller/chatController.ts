@@ -8,6 +8,11 @@ import {
 } from "../validators/chatValidators";
 import { retrievePipeline } from "../services/retrievalPipeline";
 import {
+  HISTORY_MAX_TURNS,
+  toModelHistory,
+  type HistoryTurn,
+} from "../services/conversationHistory";
+import {
   buildSources,
   buildSystemPrompt,
   buildUserPrompt,
@@ -26,10 +31,6 @@ import {
 
 function notFound(c: Context, message: string) {
   return c.json({ success: false, message }, 404);
-}
-
-function forbidden(c: Context, message = "Unauthorized") {
-  return c.json({ success: false, message }, 403);
 }
 
 // The sessions list only needs a teaser of the last message. Sending full
@@ -92,7 +93,7 @@ export const messageController = async (c: Context) => {
     }
 
     if (session.userId !== userId) {
-      return forbidden(c);
+      return notFound(c, "Chat session not found");
     }
   }
 
@@ -167,6 +168,28 @@ export const messageController = async (c: Context) => {
     data: { updatedAt: new Date() },
   });
 
+  // Prior turns for follow-up contextualization + multi-turn generation.
+  // New sessions have no history. Error-flagged assistant rows (interrupted
+  // streams) are excluded so a truncated answer never becomes context.
+  const historyRows =
+    session === null
+      ? []
+      : await prisma.chatMessage.findMany({
+          where: {
+            sessionId: sessionIdOut,
+            id: { not: userMessageId },
+            error: false,
+          },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: HISTORY_MAX_TURNS,
+          select: { role: true, content: true },
+        });
+
+  const history: HistoryTurn[] = historyRows.reverse().map((message) => ({
+    role: message.role,
+    content: message.content,
+  }));
+
   c.header("Content-Type", "application/x-ndjson");
   c.header("Cache-Control", "no-cache, no-transform");
 
@@ -200,6 +223,7 @@ export const messageController = async (c: Context) => {
         userId,
         question: cleanContent,
         documentId: effectiveDocumentId,
+        history,
         observer: (m) => {
           console.log(
             `[pipeline] ` +
@@ -209,7 +233,9 @@ export const messageController = async (c: Context) => {
               `rerank=${m.rerankProvider} ` +
               `latency=${m.rerankLatencyMs}ms ` +
               `gap_rounds=${m.gapFillRounds} ` +
-              `final=${m.finalChunkCount}`,
+              `final=${m.finalChunkCount} ` +
+              `meta=${m.metadataFilter ?? "-"} ` +
+              `meta_fb=${m.metadataFallback ? 1 : 0}`,
           );
         },
       });
@@ -222,6 +248,7 @@ export const messageController = async (c: Context) => {
       for await (const piece of streamChatAnswer({
         systemPrompt,
         userPrompt,
+        history: toModelHistory(history),
       })) {
         fullText += piece;
 
@@ -297,10 +324,9 @@ export const messageController = async (c: Context) => {
         await s.writeln(
           serializeStreamEvent({
             type: "error",
-            message:
-              error instanceof Error
-                ? unwrapChatError(error)
-                : "Stream failed. Please try again.",
+            // Never leak internal error text to clients — the full error is
+            // logged server-side above. Keep this message generic.
+            message: "Stream failed. Please try again.",
           }),
         );
       } catch {
@@ -309,16 +335,6 @@ export const messageController = async (c: Context) => {
     }
   });
 };
-
-function unwrapChatError(error: Error): string {
-  const cause = error.cause;
-
-  if (cause instanceof Error && cause.message) {
-    return `${error.message} — cause: ${cause.message}`;
-  }
-
-  return error.message;
-}
 
 export const getChatsController = async (c: Context) => {
   try {
@@ -340,7 +356,7 @@ export const getChatsController = async (c: Context) => {
         _count: { select: { messages: true } },
         messages: {
           take: 1,
-          orderBy: { createdAt: "desc" },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           select: { role: true, content: true, createdAt: true },
         },
       },
@@ -400,7 +416,7 @@ export const getMessagesController = async (c: Context) => {
     }
 
     if (session.userId !== userId) {
-      return forbidden(c);
+      return notFound(c, "Chat session not found");
     }
 
     const pageParams = readPagination(c.req.query());
@@ -471,7 +487,7 @@ export const getChatController = async (c: Context) => {
         _count: { select: { messages: true } },
         messages: {
           take: 1,
-          orderBy: { createdAt: "desc" },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           select: { role: true, content: true, createdAt: true },
         },
       },
@@ -540,7 +556,7 @@ export const renameChatController = async (c: Context) => {
     }
 
     if (session.userId !== userId) {
-      return forbidden(c);
+      return notFound(c, "Chat session not found");
     }
 
     const updated = await prisma.chatSession.update({
@@ -576,7 +592,7 @@ export const deleteChatController = async (c: Context) => {
     }
 
     if (session.userId !== userId) {
-      return forbidden(c);
+      return notFound(c, "Chat session not found");
     }
 
     // Cascade removes messages.

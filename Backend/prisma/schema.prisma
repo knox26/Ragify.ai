@@ -69,6 +69,11 @@ model Document {
   r2Key    String  @unique
   uploadId String?
 
+  // Expected part count recorded at init for complete-upload size/count
+  // verification (H1). Null for rows created before this column existed —
+  // complete recomputes from fileSize for those.
+  totalChunks Int?
+
   status UploadStatus @default(PENDING_UPLOAD)
 
   // Phase 2 re-ingest idempotency (Option B): SHA-256 of the normalized

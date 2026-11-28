@@ -3,7 +3,9 @@
   "scripts": {
     "dev": "bun run --hot src/index.ts",
     "worker": "bun run --hot src/workers/documentWorker.ts",
-    "cron": "bun run src/jobs/scheduler.ts"
+    "cron": "bun run src/jobs/scheduler.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1075.0",

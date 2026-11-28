@@ -11,7 +11,7 @@ const app = new Hono()
 // Global Middlewares
 app.use('*', logger()); 
 app.use('*', cors({
-  origin: Bun.env.FRONTEND_URL || 'http://localhost:8081', 
+  origin: Bun.env.FRONTEND_URL || 'http://localhost:5173',
   credentials: true,
 }));
 app.route("/api/auth", authRoutes);
@@ -19,8 +19,8 @@ app.route("/api/documents", documentRoutes);
 app.route("/api/chats", chatRoutes);
 
 app.onError((err, c) => {
-  console.error(`[Server Error]: ${err.message}`);
-  return c.json({ success: false, error: 'Internal Server Error' }, 500);
+  console.error(`[Server Error]: ${err.stack ?? err.message}`);
+  return c.json({ success: false, message: 'Internal Server Error' }, 500);
 });
 
 Bun.serve({

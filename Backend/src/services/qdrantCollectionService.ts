@@ -2,8 +2,7 @@ import { v5 as uuidv5 } from "uuid";
 import { qdrantClient } from "../db/qdrantClient";
 import {
   SPARSE_VECTOR_NAME,
-  sparseVectorFor,
-  type SparseVector,
+  type Bm25Document,
 } from "./sparseVectorService";
 
 const QDRANT_COLLECTION = Bun.env.QDRANT_COLLECTION;
@@ -109,7 +108,7 @@ export type QdrantPoint = {
     | number[]
     | {
         "": number[];
-        [name: string]: number[] | SparseVector;
+        [name: string]: number[] | Bm25Document;
       };
   payload: QdrantChunkPayload & Record<string, unknown>;
 };
@@ -396,6 +395,7 @@ export async function deleteStaleChunks(
  *   userId     — every retrieval match filter
  *   documentId — every retrieval match filter + deleteStaleChunks
  *   chunkIndex — deleteStaleChunks range filter
+ *   statementType + consolidationScope — metadata pre-filter (keyword match)
  *
  * Recreating an existing index is a no-op, so this is safe to call at every
  * worker boot.
@@ -413,6 +413,14 @@ export async function ensurePayloadIndexes(): Promise<void> {
     qdrantClient.createPayloadIndex(collectionName, {
       field_name: "chunkIndex",
       field_schema: "integer",
+    }),
+    qdrantClient.createPayloadIndex(collectionName, {
+      field_name: "statementType",
+      field_schema: "keyword",
+    }),
+    qdrantClient.createPayloadIndex(collectionName, {
+      field_name: "consolidationScope",
+      field_schema: "keyword",
     }),
   ]);
 }

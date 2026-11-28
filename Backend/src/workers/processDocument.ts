@@ -1,13 +1,19 @@
 import type { Job } from "bullmq";
 import type { ProcessDocumentJob } from "../queues/documentQueue";
+import type { DocumentFailureReason } from "@prisma/client";
+import type { ParsedPage } from "../parsers/parserTypes";
 import prisma from "../db/dbConfig";
+import { mapFailureReason, type IngestStage } from "../utils/ingestFailure";
 import { downloadDocument } from "../services/downloadDocumentService";
 import { parseDocument } from "../parsers/documentParser";
 import { combinePages, createLlamaChunks } from "../services/llamaDocumentService";
 import { generateEmbeddings } from "../services/embeddingService";
-import { sparseVectorFor } from "../services/sparseVectorService";
+import { bm25Document } from "../services/sparseVectorService";
 import { computeContentHash } from "../services/chunking/chunkPipeline";
-import { SEMANTIC_CHUNKING_ENABLED } from "../services/chunking/constants";
+import {
+  SEMANTIC_CHUNKING_ENABLED,
+  STATEMENT_TAGGING_ENABLED,
+} from "../services/chunking/constants";
 import { chunkToPoint } from "../services/chunking/payloadMapper";
 import {
   upsertDocumentChunks,
@@ -44,16 +50,42 @@ export async function processDocumentById(
     throw new Error(`Document ${documentId} not found`);
   }
 
+  const markFailed = (
+    failureReason: DocumentFailureReason,
+    errorMessage: string,
+  ) =>
+    prisma.document.update({
+      where: { id: documentId },
+      data: { status: "FAILED", failureReason, errorMessage },
+    });
+
+  // Active pipeline stage for failure mapping — both catch blocks turn it
+  // into the user-visible failureReason.
+  let stage: IngestStage = "process";
+
   // 1-2. Download + parse first (read-only): the content hash needs the
   // parsed text, and a hash-match no-op must not touch the status row.
-  const fileBuffer = await downloadDocument({
-    r2Key: document.r2Key,
-  });
-
-  const pages = await parseDocument({
-    buffer: fileBuffer,
-    mimeType: document.mimeType,
-  });
+  // Both run pre-claim (outside the main try), so record failures here with
+  // their stage-mapped reasons instead of leaving the row QUEUED.
+  let pages: ParsedPage[];
+  let fileBuffer: Buffer;
+  try {
+    fileBuffer = await downloadDocument({
+      r2Key: document.r2Key,
+    });
+    stage = "parse";
+    pages = await parseDocument({
+      buffer: fileBuffer,
+      mimeType: document.mimeType,
+    });
+    stage = "process";
+  } catch (error) {
+    await markFailed(
+      mapFailureReason(stage, error),
+      error instanceof Error ? error.message : "Unknown ingest error",
+    );
+    throw error;
+  }
 
   const contentHash = computeContentHash(combinePages(pages).text);
 
@@ -63,10 +95,13 @@ export async function processDocumentById(
   }
 
   // Claim atomically. Accept QUEUED (normal path), PROCESSING (stalled
-  // re-run after a crash mid-job), and COMPLETED (explicit re-ingest with a
-  // changed hash — the UUIDv5 point IDs make the re-run idempotent).
+  // re-run after a crash mid-job), COMPLETED (explicit re-ingest with a
+  // changed hash — the UUIDv5 point IDs make the re-run idempotent), and
+  // FAILED (BullMQ attempt 2+ after a transient fault wrote FAILED on an
+  // earlier attempt; still bounded by attempts: 3 since the scheduler never
+  // re-enqueues FAILED).
   const claimed = await prisma.document.updateMany({
-    where: { id: documentId, status: { in: ["QUEUED", "PROCESSING", "COMPLETED"] } },
+    where: { id: documentId, status: { in: ["QUEUED", "PROCESSING", "COMPLETED", "FAILED"] } },
     data: { status: "PROCESSING" },
   });
 
@@ -102,6 +137,7 @@ export async function processDocumentById(
       pages,
       documentId: document.id,
       semanticEnabled: SEMANTIC_CHUNKING_ENABLED,
+      enrichTags: STATEMENT_TAGGING_ENABLED,
     });
 
     // 4. No searchable content
@@ -141,6 +177,7 @@ export async function processDocumentById(
     //
     // generateEmbeddings() internally batches requests
     // to Gemini, so we do NOT make one API request per chunk.
+    stage = "embed";
     const embeddings = await generateEmbeddings({
       texts,
       taskType: "RETRIEVAL_DOCUMENT",
@@ -153,6 +190,10 @@ export async function processDocumentById(
         `Embedding count mismatch: expected ${processedChunks.length}, received ${embeddings.length}`,
       );
     }
+
+    // Embedding stage over — mapping/validation failures below are generic
+    // processing failures, not EMBEDDING_FAILED.
+    stage = "process";
 
     const qdrantPoints = processedChunks.map((chunk, index) => {
       const embedding = embeddings[index];
@@ -181,6 +222,10 @@ export async function processDocumentById(
               | "equity"
               | "notes"
               | "mdna"
+              | "abstract"
+              | "methods"
+              | "results"
+              | "conclusion"
               | "other") ?? "other",
           consolidationScope:
             (chunk.consolidationScope as
@@ -190,7 +235,7 @@ export async function processDocumentById(
         },
         { id: document.id, userId: document.userId, fileName: document.fileName },
         embedding,
-        sparseVectorFor(chunk.text),
+        bm25Document(chunk.text),
         contentHash,
       );
     });
@@ -226,17 +271,10 @@ export async function processDocumentById(
 
     console.error(`[ingest] ${documentId}: FAILED`, unwrapped);
 
-    await prisma.document.update({
-      where: {
-        id: documentId,
-      },
-      data: {
-        status: "FAILED",
-        failureReason: "PROCESSING_FAILED",
-        errorMessage:
-          error instanceof Error ? error.message : "Unknown processing error",
-      },
-    });
+    await markFailed(
+      mapFailureReason(stage, error),
+      error instanceof Error ? error.message : "Unknown processing error",
+    );
 
     throw error;
   }

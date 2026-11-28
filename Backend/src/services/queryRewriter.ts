@@ -25,6 +25,7 @@ import {
   parseSubqueries,
 } from "./subqueryService";
 import {
+  looksLikeMetricCalc,
   routeStrategy,
   type QueryRoute,
   type RetrievalStrategy,
@@ -65,15 +66,17 @@ const QUERY_REWRITE_MAX_VARIANTS = Number(Bun.env.QUERY_REWRITE_MAX_VARIANTS ?? 
 // Prompts
 // ---------------------------------------------------------------------------
 
-const HYDE_SYSTEM = [
-  "You write a short, factual document excerpt that would answer the user's question.",
-  "Keep it grounded — only mention entities and topics the user named. Do not invent specific figures, dates, or numbers.",
-  "Write 1-3 sentences in plain text. No JSON, no markdown, no preamble.",
+export const HYDE_SYSTEM = [
+  "You write an answer-shaped document passage that would answer the user's question.",
+  "Write about 100 words in plain declarative text using precise domain terminology. Do not hedge.",
+  "Only mention entities and topics the user named — never introduce new ones.",
+  "No JSON, no markdown, no preamble.",
 ].join("\n");
 
-const STEPBACK_SYSTEM = [
+export const STEPBACK_SYSTEM = [
   "You rephrase a specific question into a more abstract, principle-level question.",
   "The rephrasing should retrieve broader context (definitions, frameworks, categories) that the specific question depends on.",
+  "Example: What is Python's garbage collector? → How does Python manage memory allocation?",
   'Return ONLY a JSON object: {"stepback": "<one abstract question>"}.',
   "No text outside the JSON.",
 ].join("\n");
@@ -174,7 +177,14 @@ export async function buildQueryVariants(
   segments.push({ kind: "original", text: cleaned });
 
   // 2. Subqueries (always — the router controls whether to decompose).
-  if (strategy.has("decompose" satisfies RetrievalStrategy)) {
+  // Single-fact lookups skip the call: the model echoes the original, which
+  // dedups to nothing. Compound and metric lookups still decompose.
+  const singleFact =
+    route === "lookup" &&
+    !looksLikeMetricCalc(cleaned) &&
+    !/\band\b/i.test(cleaned) &&
+    !/;/.test(cleaned);
+  if (strategy.has("decompose" satisfies RetrievalStrategy) && !singleFact) {
     const decompose = options.decomposeQuery ?? decomposeQuery;
     try {
       const subs = await decompose(cleaned);
@@ -197,7 +207,7 @@ export async function buildQueryVariants(
     const generate = options.generateText ?? generateText;
     try {
       const raw = await withRateLimitRetry(() =>
-        generate({ system: STEPBACK_SYSTEM, user: cleaned }),
+        generate({ system: STEPBACK_SYSTEM, user: cleaned, thinkingBudget: 0 }),
       );
       const stepback = parseStepbackResponse(raw);
       if (stepback) {

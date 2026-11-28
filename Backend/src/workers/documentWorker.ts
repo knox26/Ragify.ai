@@ -5,15 +5,21 @@ import { processDocument } from "./processDocument";
 import {
   ensurePayloadIndexes,
   ensureQdrantCollection,
+  verifyQdrantCollection,
 } from "../services/qdrantCollectionService";
 
 // Ensure the collection exists with the sparse vector config hybrid retrieval
-// needs. Idempotent; fails loudly at boot if an existing collection lacks it
-// (must be recreated + re-ingested), so a stale dense-only collection is never
-// silently used.
-ensureQdrantCollection().catch((error) => {
-  console.warn("[worker] could not ensure Qdrant collection", error);
-});
+// needs, then verify its dense dimension. Both must pass before the worker
+// starts taking jobs — otherwise a missing collection (Qdrant down at boot)
+// or a dimension-mismatched one fails every job confusingly instead of once
+// loudly here.
+try {
+  await ensureQdrantCollection();
+  await verifyQdrantCollection();
+} catch (error) {
+  console.error("[worker] Qdrant collection check failed — exiting", error);
+  process.exit(1);
+}
 
 // Qdrant range filters (deleteStaleChunks) require a payload index on
 // chunkIndex. Ensure it at boot — idempotent, non-fatal if Qdrant is down

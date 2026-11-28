@@ -1,10 +1,12 @@
 import { qdrantClient } from "../db/qdrantClient";
+import { withRateLimitRetry } from "../utils/retry";
 import { generateEmbedding } from "./embeddingService";
+import type { ConsolidationScope, StatementType } from "./chunking/types";
 import type { QdrantChunkPayload } from "./qdrantCollectionService";
 import {
   SPARSE_VECTOR_NAME,
-  sparseVectorFor,
-  type SparseVector,
+  bm25Document,
+  type Bm25Document,
 } from "./sparseVectorService";
 
 const QDRANT_COLLECTION = Bun.env.QDRANT_COLLECTION;
@@ -27,21 +29,68 @@ export type RetrievedChunk = {
   score: number;
   /** Section context from payload (Fix B1). Absent on pre-Phase-2 points. */
   parentText?: string;
+  /** Statement tag from payload. Absent on untagged points. */
+  statementType?: string;
+  /** Scope tag from payload. Absent on untagged points. */
+  consolidationScope?: string;
 };
 
 /**
  * Multi-tenancy boundary for every retrieval. The userId condition is ALWAYS
  * present — a documentId alone never grants access. Adding a documentId scopes
  * the query to one document (global chat leaves it unset).
+ *
+ * Optional metadata narrows the pool WITHOUT risking recall: the should-list
+ * always retains the cross-cutting sections (notes, mdna) and the fallback
+ * buckets (other, unspecified), so only chunks positively tagged as a
+ * DIFFERENT statement/scope are excluded. Untagged points are retained via
+ * an `is_empty` branch.
  */
+export type MetadataHint = {
+  statementType?: StatementType | null;
+  scope?: ConsolidationScope | null;
+};
+
+/**
+ * Buckets always retained alongside a filter target: cross-cutting
+ * sections plus the fallbacks. Shared with the eval precision check so
+ * the two can never disagree — both go through retainedForStatement.
+ */
+export const STATEMENT_RETAINED = ["notes", "mdna", "other"];
+export const SCOPE_RETAINED = ["unspecified"];
+
+/** Paper sections keep only the fallback bucket (no notes/mdna there). */
+const PAPER_STATEMENT_TYPES = ["abstract", "methods", "results", "conclusion"];
+const PAPER_RETAINED = ["other"];
+
+export function retainedForStatement(target: string | null): string[] {
+  return target !== null && PAPER_STATEMENT_TYPES.includes(target)
+    ? PAPER_RETAINED
+    : STATEMENT_RETAINED;
+}
+
+type MetadataShouldCondition =
+  | {
+      key: "statementType" | "consolidationScope";
+      match: { value: string };
+    }
+  // Untagged (pre-Phase-2) points carry neither key — the is_empty branch
+  // keeps them in the pool instead of silently dropping the old corpus.
+  | {
+      is_empty: { key: "statementType" | "consolidationScope" };
+    };
+
+type MustCondition =
+  | { key: "userId"; match: { value: string } }
+  | { key: "documentId"; match: { value: string } }
+  | { should: MetadataShouldCondition[] };
+
 export function buildRetrievalFilter(
   userId: string,
   documentId?: string | null,
+  metadata?: MetadataHint,
 ) {
-  const must: Array<
-    | { key: "userId"; match: { value: string } }
-    | { key: "documentId"; match: { value: string } }
-  > = [
+  const must: MustCondition[] = [
     {
       key: "userId",
       match: { value: userId },
@@ -52,6 +101,38 @@ export function buildRetrievalFilter(
     must.push({
       key: "documentId",
       match: { value: documentId },
+    });
+  }
+
+  if (metadata?.statementType) {
+    const values = [metadata.statementType, ...retainedForStatement(metadata.statementType)].filter(
+      (value, index, all) => all.indexOf(value) === index,
+    );
+
+    must.push({
+      should: [
+        ...values.map((value) => ({
+          key: "statementType" as const,
+          match: { value },
+        })),
+        { is_empty: { key: "statementType" as const } },
+      ],
+    });
+  }
+
+  if (metadata?.scope) {
+    const values = [metadata.scope, ...SCOPE_RETAINED].filter(
+      (value, index, all) => all.indexOf(value) === index,
+    );
+
+    must.push({
+      should: [
+        ...values.map((value) => ({
+          key: "consolidationScope" as const,
+          match: { value },
+        })),
+        { is_empty: { key: "consolidationScope" as const } },
+      ],
     });
   }
 
@@ -85,6 +166,12 @@ export function toRetrievedChunk(
     return null;
   }
 
+  // Defense in depth: the Qdrant filter already scopes by userId, but a
+  // cross-tenant point that slips through must never be served.
+  if (payload.userId !== userId) {
+    return null;
+  }
+
   const chunk: RetrievedChunk = {
     documentId,
     // Old points (ingested before fileName was added) lack the field — fall
@@ -104,6 +191,17 @@ export function toRetrievedChunk(
     chunk.parentText = payload.parentText;
   }
 
+  if (typeof payload.statementType === "string" && payload.statementType.trim()) {
+    chunk.statementType = payload.statementType;
+  }
+
+  if (
+    typeof payload.consolidationScope === "string" &&
+    payload.consolidationScope.trim()
+  ) {
+    chunk.consolidationScope = payload.consolidationScope;
+  }
+
   return chunk;
 }
 
@@ -120,7 +218,7 @@ export function buildHybridQuery({
   topK,
 }: {
   vector: number[];
-  sparse: SparseVector;
+  sparse: Bm25Document;
   filter: ReturnType<typeof buildRetrievalFilter>;
   topK: number;
 }) {
@@ -141,24 +239,33 @@ export async function retrieveChunks({
   query,
   documentId,
   topK = CHAT_TOP_K,
+  metadata,
 }: {
   userId: string;
   query: string;
   documentId?: string | null;
   topK?: number;
+  metadata?: MetadataHint;
 }): Promise<RetrievedChunk[]> {
   const vector = await generateEmbedding({
     text: query,
     taskType: "RETRIEVAL_QUERY",
   });
 
-  const sparse = sparseVectorFor(query);
+  const sparse = bm25Document(query);
 
-  const filter = buildRetrievalFilter(userId, documentId);
+  const filter = buildRetrievalFilter(userId, documentId, metadata);
 
-  const result = await qdrantClient.query(
-    collectionName,
-    buildHybridQuery({ vector, sparse, filter, topK }),
+  // One retry on a transient Qdrant failure (429 / socket hiccup) with a
+  // short budget for the chat path. Exhaustion rethrows, so callers keep
+  // their exact fail-open behavior.
+  const result = await withRateLimitRetry(
+    () =>
+      qdrantClient.query(
+        collectionName,
+        buildHybridQuery({ vector, sparse, filter, topK }),
+      ),
+    { attempts: 2, maxDelayMs: 2_000 },
   );
 
   const chunks: RetrievedChunk[] = [];
