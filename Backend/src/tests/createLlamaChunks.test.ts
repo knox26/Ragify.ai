@@ -424,3 +424,35 @@ describe("createLlamaChunks", () => {
     }
   });
 });
+
+describe("createLlamaChunks tag enrichment", () => {
+  const pages = [
+    {
+      pageNumber: 1,
+      text: "Consolidated quarterly highlights. Revenue was 10 million this quarter.",
+    },
+  ];
+
+  test("retags untagged sections and backfills scope when enabled", async () => {
+    const chunks = await createLlamaChunks({
+      pages,
+      documentId: "enrich-doc",
+      enrichTags: true,
+      tagSection: async () => "income_statement",
+    });
+
+    expect(chunks.length).toBeGreaterThan(0);
+    expect(chunks.every((c) => c.statementType === "income_statement")).toBe(true);
+    expect(chunks.every((c) => c.consolidationScope === "consolidated")).toBe(true);
+  });
+
+  test("leaves tags untouched when enrichment is off (default)", async () => {
+    const chunks = await createLlamaChunks({
+      pages,
+      documentId: "enrich-doc",
+    });
+
+    expect(chunks.length).toBeGreaterThan(0);
+    expect(chunks.every((c) => c.statementType === "other")).toBe(true);
+  });
+});

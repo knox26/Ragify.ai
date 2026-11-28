@@ -180,7 +180,7 @@ describe("PDF parsing integration", () => {
     }
   });
 
-  test("should return no pages and no chunks for a scanned PDF with no text layer", async () => {
+  test("should report OCR_REQUIRED for a scanned PDF with no text layer", async () => {
     const fixturePath = new URL(
       "./fixtures/scanned-no-text.pdf",
       import.meta.url,
@@ -188,24 +188,16 @@ describe("PDF parsing integration", () => {
 
     const buffer = await readFile(fixturePath);
 
-    const pages = await parsePdf({ buffer, mimeType: MIME_TYPES.PDF });
-
     /*
      * The fixture contains only a rasterized image and no
-     * extractable text layer.
+     * extractable text layer. That is an OCR job, not an empty
+     * document, so the parser tags it OCR_REQUIRED (mapped to the
+     * user-visible failureReason) instead of returning [].
      */
-    expect(pages).toEqual([]);
-
-    const chunks = await createLlamaChunks({
-      pages,
-      documentId: "scanned-test-id",
-    });
-
-    /*
-     * With no parsed pages, there is nothing for LlamaIndex
-     * to split into chunks.
-     */
-    expect(chunks).toEqual([]);
+    const error = await parsePdf({ buffer, mimeType: MIME_TYPES.PDF }).catch(
+      (e) => e,
+    );
+    expect((error as { code?: unknown }).code).toBe("OCR_REQUIRED");
   });
 
   test("should preserve real page numbers when an image-only page is in the middle", async () => {

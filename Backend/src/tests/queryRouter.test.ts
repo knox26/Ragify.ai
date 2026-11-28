@@ -3,11 +3,13 @@ import {
   classifyByRules,
   looksLikeComparison,
   looksLikeConceptual,
+  looksLikeList,
   looksLikeMetricCalc,
   looksLikeMultiHop,
   parseRouteResponse,
   routeQuery,
   routeStrategy,
+  ROUTER_SYSTEM,
   type QueryRoute,
 } from "../services/queryRouter";
 
@@ -263,11 +265,66 @@ describe("routeQuery", () => {
     });
     expect(result).toEqual({ route: "default", source: "default", confidence: 0 });
   });
+
+  test("LLM fallback disables thinking for the one-word verdict", async () => {
+    let seen: { thinkingBudget?: number } = {};
+    const result = await routeQuery("TCS Q1 earnings", {
+      generateText: async (args) => {
+        seen = args;
+        return '{"route": "conceptual", "confidence": 0.7}';
+      },
+    });
+
+    expect(result.source).toBe("llm");
+    expect(seen.thinkingBudget).toBe(0);
+  });
 });
 
 // ---------------------------------------------------------------------------
 // routeStrategy — D3 matrix
 // ---------------------------------------------------------------------------
+
+describe("looksLikeList", () => {
+  test("name/list enumeration questions", () => {
+    expect(
+      looksLikeList("Name the five values-based principles of the OECD AI Principles."),
+    ).toBe(true);
+    expect(looksLikeList("List the audit committee members")).toBe(true);
+  });
+
+  test("non-list questions", () => {
+    expect(looksLikeList("What was revenue in 2021?")).toBe(false);
+    expect(looksLikeList("Compare AES and TCS ROA")).toBe(false);
+  });
+
+  test("classifyByRules routes lists before conceptual", () => {
+    expect(
+      classifyByRules("Name the five values-based principles of the OECD AI Principles."),
+    ).toBe("list_collection");
+  });
+});
+
+describe("ROUTER_SYSTEM", () => {
+  test("few-shot example per route", () => {
+    for (const route of [
+      "lookup",
+      "metric_calc",
+      "multi_hop",
+      "comparison",
+      "conceptual",
+      "list_collection",
+    ]) {
+      expect(ROUTER_SYSTEM).toContain(`- ${route}:`);
+    }
+    expect(ROUTER_SYSTEM).toMatch(/e\.g\./);
+  });
+
+  test("parseRouteResponse accepts list_collection", () => {
+    expect(
+      parseRouteResponse('{"route": "list_collection", "confidence": 0.8}'),
+    ).toEqual({ route: "list_collection", confidence: 0.8 });
+  });
+});
 
 describe("routeStrategy (D3 matrix)", () => {
   const cases: Array<[QueryRoute, string[]]> = [
@@ -276,6 +333,7 @@ describe("routeStrategy (D3 matrix)", () => {
     ["multi_hop", ["decompose", "stepback", "gapFill"]],
     ["comparison", ["decompose", "stepback", "gapFill"]],
     ["conceptual", ["decompose", "hyde", "stepback"]],
+    ["list_collection", ["decompose", "gapFill"]],
   ];
 
   for (const [route, expected] of cases) {

@@ -42,6 +42,33 @@ describe("headingDetector", () => {
     expect(isHeadingLine("Notes to Consolidated Financial Statements")).toBe(true);
   });
 
+  test("bare-number and section-prefix headings", () => {
+    expect(isHeadingLine("1 INTRODUCTION")).toBe(true);
+    expect(isHeadingLine("2 LITERATURE REVIEW")).toBe(true);
+    expect(isHeadingLine("Item 1A. Risk Factors")).toBe(true);
+    expect(isHeadingLine("Chapter 3: Intro")).toBe(true);
+    expect(isHeadingLine("Section 2: Methods")).toBe(true);
+    // Already caught by the short-title fallback — pinned against regressions.
+    expect(isHeadingLine("Section 2.3 Results")).toBe(true);
+  });
+
+  test("multi-char roman section prefixes", () => {
+    expect(isHeadingLine("Article III: Scope")).toBe(true);
+    expect(isHeadingLine("Section IV (2024)")).toBe(true);
+    // Single roman letters stay conservative: "Article I: ..." is
+    // indistinguishable from prose cross-references.
+    expect(isHeadingLine("Article I: Scope")).toBe(false);
+  });
+
+  test("digit-led content lines are not headings", () => {
+    expect(isHeadingLine("2024 revenue grew")).toBe(false);
+    expect(isHeadingLine("$3.2 million")).toBe(false);
+    expect(isHeadingLine("3.5% margin")).toBe(false);
+    expect(isHeadingLine("1 Intro ... 5")).toBe(false);
+    expect(isHeadingLine("Section 2 of the agreement states the terms.")).toBe(false);
+    expect(isHeadingLine("See Section 2 for details.")).toBe(false);
+  });
+
   test("normalize + extract + split", () => {
     expect(normalizeHeadingLine("  Balance   Sheets ")).toBe("Balance Sheets");
     expect(extractSectionTitle(["prose line.", "# Title", "more"])).toBe("# Title");

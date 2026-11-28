@@ -58,6 +58,7 @@ describe("toRetrievedChunk parent passthrough", () => {
         score: 1,
         payload: {
           documentId: "d",
+          userId: "u",
           chunkIndex: 3,
           text: "t",
           pageStart: 1,
@@ -77,6 +78,7 @@ describe("toRetrievedChunk parent passthrough", () => {
         score: 1,
         payload: {
           documentId: "d",
+          userId: "u",
           chunkIndex: 3,
           text: "t",
           pageStart: 1,

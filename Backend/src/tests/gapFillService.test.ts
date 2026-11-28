@@ -1,5 +1,12 @@
-import { describe, expect, test } from "bun:test";
-import { parseGapResponse } from "../services/gapFillService";
+import { describe, expect, test, spyOn } from "bun:test";
+import * as chatService from "../services/chatService";
+import { type RetrievedChunk } from "../services/retrievalService";
+import {
+  GAP_CHECK_CHARS,
+  GAP_SYSTEM,
+  detectGaps,
+  parseGapResponse,
+} from "../services/gapFillService";
 
 describe("parseGapResponse", () => {
   test("complete response yields no follow-up queries", () => {
@@ -37,5 +44,33 @@ describe("parseGapResponse", () => {
   test("malformed input falls back to no gaps", () => {
     expect(parseGapResponse("not json at all")).toEqual([]);
     expect(parseGapResponse('{"missing": ["x"]}')).toEqual([]);
+  });
+});
+
+describe("gap check contract", () => {
+  test("checker sees past the lead paragraph", () => {
+    expect(GAP_CHECK_CHARS).toBeGreaterThanOrEqual(2000);
+  });
+
+  test("figure-without-concept counts as missing", () => {
+    expect(GAP_SYSTEM).toMatch(/defining concept still counts as missing/i);
+    expect(GAP_SYSTEM).toMatch(/definitional query/i);
+  });
+});
+
+describe("detectGaps (via mocked generateText)", () => {
+  test("disables thinking for the short gap verdict", async () => {
+    const spy = spyOn(chatService, "generateText").mockResolvedValue('{"complete": true}');
+
+    try {
+      const chunks = [
+        { text: "Revenue was $10M.", fileName: "f.pdf", pageStart: 1, pageEnd: 1 },
+      ] as RetrievedChunk[];
+      await detectGaps("What was revenue?", chunks);
+
+      expect(spy.mock.calls[0][0]).toMatchObject({ thinkingBudget: 0 });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

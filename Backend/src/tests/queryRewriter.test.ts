@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   buildOrderedVariants,
   buildQueryVariants,
+  HYDE_SYSTEM,
   parseStepbackResponse,
+  STEPBACK_SYSTEM,
 } from "../services/queryRewriter";
 
 // ---------------------------------------------------------------------------
@@ -118,6 +120,34 @@ describe("buildQueryVariants", () => {
     });
     expect(out.map((v) => v.kind)).toEqual(["original"]);
     expect(out[0]?.text).toBe("What was AES revenue?");
+  });
+
+  test("skips the decompose call for single-fact lookups", async () => {
+    let calls = 0;
+    const out = await buildQueryVariants("What was AES revenue?", "lookup", {
+      decomposeQuery: async () => {
+        calls++;
+        return ["What was AES revenue?"];
+      },
+    });
+    expect(calls).toBe(0);
+    expect(out.map((v) => v.kind)).toEqual(["original"]);
+  });
+
+  test("still decomposes compound or metric lookups", async () => {
+    let calls = 0;
+    const counting = async () => {
+      calls++;
+      return ["AES revenue FY27"];
+    };
+    await buildQueryVariants("What was AES revenue and profit?", "lookup", {
+      decomposeQuery: counting,
+    });
+    expect(calls).toBe(1);
+    await buildQueryVariants("What is the quick ratio?", "lookup", {
+      decomposeQuery: counting,
+    });
+    expect(calls).toBe(2);
   });
 
   test("includes subqueries when decompose is enabled", async () => {
@@ -308,5 +338,52 @@ describe("buildQueryVariants", () => {
     expect(out.find((v) => v.kind === "stepback")).toBeUndefined();
     expect(out.find((v) => v.kind === "original")).toBeDefined();
     expect(out.find((v) => v.kind === "subquery")).toBeDefined();
+  });
+
+  test("step-back disables thinking for the one-question verdict", async () => {
+    let seen: { thinkingBudget?: number } = {};
+    const out = await buildQueryVariants("AES vs TCS", "multi_hop", {
+      decomposeQuery: async () => ["AES vs TCS"],
+      generateText: async (args) => {
+        seen = args;
+        return '{"stepback": "abstract"}';
+      },
+      hydeEnabled: false,
+    });
+
+    expect(out.find((v) => v.kind === "stepback")).toBeDefined();
+    expect(seen.thinkingBudget).toBe(0);
+  });
+
+  test("HyDE keeps the default thinking budget", async () => {
+    const seen: Array<{ thinkingBudget?: number }> = [];
+    await buildQueryVariants(
+      "Why do rumors spread faster than verified news on social media?",
+      "conceptual",
+      {
+        decomposeQuery: async () => ["Why do rumors spread?"],
+        generateText: async (args) => {
+          seen.push(args);
+          return "A short hypothetical answer.";
+        },
+        stepbackEnabled: false,
+      },
+    );
+
+    expect(seen.length).toBe(1);
+    expect(seen[0].thinkingBudget).toBeUndefined();
+  });
+});
+
+describe("rewrite prompts", () => {
+  test("HyDE asks for an answer-shaped passage, no hedging", () => {
+    expect(HYDE_SYSTEM).toMatch(/answer-shaped/i);
+    expect(HYDE_SYSTEM).toMatch(/do not hedge/i);
+    expect(HYDE_SYSTEM).toMatch(/only mention entities.*user named/i);
+  });
+
+  test("stepback carries a worked example", () => {
+    expect(STEPBACK_SYSTEM).toMatch(/example:/i);
+    expect(STEPBACK_SYSTEM).toMatch(/memory allocation/i);
   });
 });

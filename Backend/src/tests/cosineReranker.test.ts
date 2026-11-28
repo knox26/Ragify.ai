@@ -102,7 +102,10 @@ describe("CosineReranker", () => {
 describe("CosineReranker variants", () => {
   test("component chunk is judged against its subquery, not the question", async () => {
     const candidates = [candidate("d:prose", 0.5), candidate("d:numbers", 0.5)];
-    const vecById = { "d:prose": [1, 0], "d:numbers": [0, 1] };
+    const vecById: Record<string, number[]> = {
+      "d:prose": [1, 0],
+      "d:numbers": [0, 1],
+    };
     const r = new CosineReranker(
       {
         embedQuery: async (text: string) =>

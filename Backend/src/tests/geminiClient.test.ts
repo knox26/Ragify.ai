@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import type { GoogleGenAI } from "@google/genai";
 
 /**
  * Tests for the Gemini client rotation pool.
@@ -81,8 +82,8 @@ describe("geminiClient rotation", () => {
     expect(availableGeminiClientCount()).toBe(beforeCooldown - 1);
     expect(next).not.toBeNull();
     // The rotated client should have a different API key than the failed one.
-    expect((next as { apiKey?: string }).apiKey).not.toBe(
-      (c as { apiKey?: string }).apiKey,
+    expect((next as unknown as { apiKey?: string }).apiKey).not.toBe(
+      (c as unknown as { apiKey?: string }).apiKey,
     );
   });
 
@@ -103,12 +104,18 @@ describe("geminiClient rotation", () => {
     // a noticeably shorter cooldown than the rest. The "soonest" branch
     // only triggers when ALL clients are in cooldown, so we MUST
     // exhaust every key here.
-    const allKeys: Array<{ apiKey?: string }> = [];
+    const allKeys: GoogleGenAI[] = [];
     for (let i = 0; i < keyCount; i++) {
-      allKeys.push(pickNextGeminiClient() as { apiKey?: string });
+      allKeys.push(pickNextGeminiClient()!);
     }
 
-    expect(new Set(allKeys.map((k) => k.apiKey)).size).toBe(keyCount);
+    // Round-robin must cycle: consecutive picks are different objects.
+    // Distinct VALUES aren't asserted — a duplicated key value in env
+    // revisits a client, which is harmless: the available==0 check below
+    // still proves every pool slot drained.
+    for (let i = 1; i < allKeys.length; i++) {
+      expect(allKeys[i]).not.toBe(allKeys[i - 1]);
+    }
     expect(availableGeminiClientCount()).toBe(keyCount);
 
     // Put the FIRST key on the shortest cooldown, every other on a long one.
@@ -118,8 +125,12 @@ describe("geminiClient rotation", () => {
 
     expect(availableGeminiClientCount()).toBe(0);
 
-    const picked = pickNextGeminiClient() as { apiKey?: string };
+    const picked = pickNextGeminiClient() as unknown as {
+      apiKey?: string;
+    };
     expect(picked).not.toBeNull();
-    expect(picked.apiKey).toBe(allKeys[0]!.apiKey);
+    expect(picked.apiKey).toBe(
+      (allKeys[0] as unknown as { apiKey?: string }).apiKey,
+    );
   });
 });

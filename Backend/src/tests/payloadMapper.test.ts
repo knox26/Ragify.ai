@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { PROCESSING_VERSION } from "../services/chunking/constants";
 import { chunkToPoint } from "../services/chunking/payloadMapper";
 import { buildChunkPointId } from "../services/qdrantCollectionService";
-import { sparseVectorFor } from "../services/sparseVectorService";
+import { bm25Document } from "../services/sparseVectorService";
 import type { Chunk } from "../services/chunking/types";
 
 const CHUNK: Chunk = {
@@ -24,7 +24,7 @@ const DOC = { id: "doc1", userId: "user1", fileName: "10-K.pdf" };
 
 describe("payloadMapper", () => {
   test("full payload + deterministic id + version/hash", () => {
-    const point = chunkToPoint(CHUNK, DOC, [0.1, 0.2], sparseVectorFor(CHUNK.text), "hash1");
+    const point = chunkToPoint(CHUNK, DOC, [0.1, 0.2], bm25Document(CHUNK.text), "hash1");
     expect(point.id).toBe(buildChunkPointId("doc1", 2));
     expect(point.payload).toMatchObject({
       documentId: "doc1",
@@ -41,7 +41,7 @@ describe("payloadMapper", () => {
 
   test("missing userId / bad offsets / empty text throw", () => {
     const embed = [0.1];
-    const sparse = sparseVectorFor("x");
+    const sparse = bm25Document("x");
     expect(() => chunkToPoint(CHUNK, { ...DOC, userId: "" }, embed, sparse, "h")).toThrow();
     expect(() => chunkToPoint({ ...CHUNK, text: " " }, DOC, embed, sparse, "h")).toThrow();
     expect(() =>

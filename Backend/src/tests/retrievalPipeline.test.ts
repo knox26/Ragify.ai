@@ -445,3 +445,304 @@ describe("retrievePipeline", () => {
     expect(chunks.length).toBe(1);
   });
 });
+
+describe("retrievePipeline contextualize step", () => {
+  const history = [
+    { role: "USER" as const, content: "What was AES revenue in 2021?" },
+    { role: "ASSISTANT" as const, content: "AES revenue was $10M." },
+  ];
+
+  test("retrieves with the standalone question when history resolves it", async () => {
+    const byQuery = new Map<string, RetrievedChunk[]>([
+      [
+        "What was AES revenue in 2022?",
+        [
+          chunk("d", 0, "AES 2022 revenue"),
+          chunk("d", 1, "b"),
+          chunk("d", 2, "c"),
+          chunk("d", 3, "d"),
+        ],
+      ],
+    ]);
+    const { retriever, calls } = makeFakeRetriever(byQuery);
+    let contextualized: boolean | null = null;
+
+    const chunks = await retrievePipeline({
+      userId: "u",
+      question: "What about 2022?",
+      history,
+      contextualize: async () => "What was AES revenue in 2022?",
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+      observer: (m) => {
+        contextualized = m.contextualized;
+      },
+    });
+
+    expect(calls.map((c) => c.query)).toEqual([
+      "What was AES revenue in 2022?",
+    ]);
+    expect(contextualized as boolean | null).toBe(true);
+    expect(chunks.map((c) => c.text)).toContain("AES 2022 revenue");
+  });
+
+  test("skips contextualize when history is empty", async () => {
+    const byQuery = new Map<string, RetrievedChunk[]>([
+      ["hello", [chunk("d", 0, "x")]],
+    ]);
+    const { retriever, calls } = makeFakeRetriever(byQuery);
+    let contextualizeCalls = 0;
+
+    await retrievePipeline({
+      userId: "u",
+      question: "hello",
+      history: [],
+      contextualize: async (q) => {
+        contextualizeCalls++;
+        return q;
+      },
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+    });
+
+    expect(contextualizeCalls).toBe(0);
+    expect(calls.map((c) => c.query)).toEqual(["hello"]);
+  });
+
+  test("falls back to the original question when contextualize throws", async () => {
+    const byQuery = new Map<string, RetrievedChunk[]>([
+      ["What about 2022?", [chunk("d", 0, "x")]],
+    ]);
+    const { retriever, calls } = makeFakeRetriever(byQuery);
+    let contextualized: boolean | null = null;
+
+    const chunks = await retrievePipeline({
+      userId: "u",
+      question: "What about 2022?",
+      history,
+      contextualize: async () => {
+        throw new Error("LLM down");
+      },
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+      observer: (m) => {
+        contextualized = m.contextualized;
+      },
+    });
+
+    expect(calls.map((c) => c.query)).toEqual(["What about 2022?"]);
+    expect(contextualized as boolean | null).toBe(false);
+    expect(chunks.length).toBe(1);
+  });
+});
+
+describe("retrievePipeline statement filter", () => {
+  function recordingRetriever() {
+    const seen: Array<{ query: string; metadata?: unknown }> = [];
+    const retriever: PipelineRetriever = async ({ query, metadata }) => {
+      seen.push({ query, metadata });
+      // Healthy pool (4+) so the metadata guard stays quiet unless the
+      // test under study is the guard itself.
+      return [
+        chunk("d", 0, "w"),
+        chunk("d", 1, "x"),
+        chunk("d", 2, "y"),
+        chunk("d", 3, "z"),
+      ];
+    };
+    return { retriever, seen };
+  }
+
+  test("passes the classified statement hint to the retriever", async () => {
+    const { retriever, seen } = recordingRetriever();
+    let metadataFilter: string | null | undefined;
+
+    await retrievePipeline({
+      userId: "u",
+      question: "What was revenue in 2022?",
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+      observer: (m) => {
+        metadataFilter = m.metadataFilter;
+      },
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.metadata).toEqual({
+      statementType: "income_statement",
+      scope: null,
+    });
+    expect(metadataFilter).toBe("income_statement");
+  });
+
+  test("passes no metadata for ambiguous questions", async () => {
+    const { retriever, seen } = recordingRetriever();
+    let metadataFilter: string | null | undefined = "unset";
+
+    await retrievePipeline({
+      userId: "u",
+      question: "Who is the CEO?",
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+      observer: (m) => {
+        metadataFilter = m.metadataFilter;
+      },
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.metadata).toBeUndefined();
+    expect(metadataFilter as string | null | undefined).toBe(null);
+  });
+
+  test("gap-fill retrievals carry the same metadata", async () => {
+    const { retriever, seen } = recordingRetriever();
+    let gapCalls = 0;
+
+    await retrievePipeline({
+      userId: "u",
+      question: "What was revenue in 2022?",
+      router: fixedRouter("metric_calc"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: async () => {
+        gapCalls++;
+        return gapCalls === 1 ? ["follow-up query"] : [];
+      },
+    });
+
+    expect(seen.length).toBeGreaterThan(1);
+    for (const call of seen) {
+      expect(call.metadata).toEqual({
+        statementType: "income_statement",
+        scope: null,
+      });
+    }
+  });
+
+  test("retries metadata-unfiltered when the filtered pool is thin", async () => {
+    const seen: Array<{ metadata?: unknown; documentId?: string | null }> = [];
+    const retriever: PipelineRetriever = async ({ metadata, documentId }) => {
+      seen.push({ metadata, documentId: documentId ?? null });
+      return metadata ? [] : [chunk("d1", 0, "unfiltered hit")];
+    };
+    let metadataFallback: boolean | null = null;
+
+    const chunks = await retrievePipeline({
+      userId: "u",
+      question: "What was revenue in 2022?",
+      documentId: "d1",
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+      observer: (m) => {
+        metadataFallback = m.metadataFallback;
+      },
+    });
+
+    expect(chunks).toHaveLength(1);
+    expect(metadataFallback as boolean | null).toBe(true);
+    // Tenancy intact on the retry: same user scope, only metadata dropped.
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual({ metadata: undefined, documentId: "d1" });
+  });
+
+  test("does not retry when the filtered pool is healthy", async () => {
+    const seen: Array<{ metadata?: unknown }> = [];
+    const retriever: PipelineRetriever = async ({ metadata }) => {
+      seen.push({ metadata });
+      return [
+        chunk("d", 0, "a"),
+        chunk("d", 1, "b"),
+        chunk("d", 2, "c"),
+        chunk("d", 3, "d"),
+        chunk("d", 4, "e"),
+      ];
+    };
+    let metadataFallback: boolean | null = null;
+
+    await retrievePipeline({
+      userId: "u",
+      question: "What was revenue in 2022?",
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+      observer: (m) => {
+        metadataFallback = m.metadataFallback;
+      },
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(metadataFallback as boolean | null).toBe(false);
+  });
+
+  test("never retries when no metadata filter is active", async () => {
+    let calls = 0;
+    const retriever: PipelineRetriever = async () => {
+      calls++;
+      return [];
+    };
+    let metadataFallback: boolean | null = null;
+
+    const chunks = await retrievePipeline({
+      userId: "u",
+      question: "Who is the CEO?",
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+      observer: (m) => {
+        metadataFallback = m.metadataFallback;
+      },
+    });
+
+    expect(calls).toBe(1);
+    expect(chunks).toHaveLength(0);
+    expect(metadataFallback as boolean | null).toBe(false);
+  });
+
+  test("classifies the contextualized question, not the raw follow-up", async () => {
+    const { retriever, seen } = recordingRetriever();
+
+    await retrievePipeline({
+      userId: "u",
+      question: "What about 2022?",
+      history: [
+        { role: "USER", content: "What was AES revenue in 2021?" },
+        { role: "ASSISTANT", content: "AES revenue was $10M." },
+      ],
+      contextualize: async () => "What was AES revenue in 2022?",
+      router: fixedRouter("lookup"),
+      rewriter: emptyRewriter,
+      retriever,
+      reranker: new NoopReranker(),
+      gapDetector: noGapDetector,
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.metadata).toEqual({
+      statementType: "income_statement",
+      scope: null,
+    });
+  });
+});

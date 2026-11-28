@@ -176,6 +176,21 @@ describe("decomposeQuery (via mocked generateText)", () => {
       spy.mockRestore();
     }
   });
+
+  test("disables thinking for the short subquery list", async () => {
+    const spy = spyOn(chatService, "generateText").mockResolvedValue(
+      '{"subqueries": ["standalone profit"]}',
+    );
+
+    try {
+      const { decomposeQuery } = await import("../services/subqueryService");
+      await decomposeQuery("What was standalone profit?");
+
+      expect(spy.mock.calls[0][0]).toMatchObject({ thinkingBudget: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe("augmentCollectionSubqueries", () => {
