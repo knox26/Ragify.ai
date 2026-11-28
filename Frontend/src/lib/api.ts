@@ -21,10 +21,8 @@ export interface PaginationMeta {
   hasMore: boolean;
 }
 
-// Auth endpoints return the user at the top level, not inside `data`.
-export interface AuthResponse extends Omit<ApiResponse<AuthUser>, "data"> {
-  user: AuthUser;
-}
+// Auth endpoints return the user inside the standard `data` envelope key.
+export interface AuthResponse extends ApiResponse<AuthUser> {}
 
 export type DocumentStatus =
   | "PENDING_UPLOAD"

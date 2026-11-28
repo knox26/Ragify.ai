@@ -28,9 +28,9 @@ export const useAuthStore = create<AuthState>()(
         set({ isLoading: true, error: null });
         try {
           const response = await api.login({ email, password });
-          if (response.success && response.user) {
+          if (response.success && response.data) {
             set({
-              user: response.user,
+              user: response.data,
               isAuthenticated: true,
               isLoading: false,
               error: null,
@@ -52,9 +52,9 @@ export const useAuthStore = create<AuthState>()(
         set({ isLoading: true, error: null });
         try {
           const response = await api.signup({ name, email, password });
-          if (response.success && response.user) {
+          if (response.success && response.data) {
             set({
-              user: response.user,
+              user: response.data,
               isAuthenticated: true,
               isLoading: false,
               error: null,
